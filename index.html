@@ -860,6 +860,15 @@ a.v2-pill--link[aria-current="true"] { border-color:var(--color-line-3); backgro
 /* The shell's tables keep their first two columns on one line (.v2-table td:nth-child(-n+2)); a name cell wraps. */
 .v2-table.v2-wb__table td.v2-wb__name, .v2-table.v2-wb__table td.v2-wb__prices, .v2-table.v2-record__table td.v2-record__item { white-space:normal; }
 
+/* #523 2b (specs/workbench.md 11.4, 11.5): a live strategy's rule fields, the review digest and the commit's outcome. */
+.v2-wb__rule-list { display:grid; grid-template-columns:minmax(6rem, max-content) 1fr; gap:var(--space-2) var(--space-4); margin:0;
+  color:var(--color-ink-2); }
+.v2-wb__rule-list dt { color:var(--color-ink-3); }
+.v2-wb__rule-list dd { margin:0; min-width:0; overflow-wrap:anywhere; }
+.v2-commit__digest { margin:var(--space-3) 0 0; color:var(--color-ink-3); }
+.v2-commit__digest code, .v2-commit__status code { font-family:var(--font-mono); overflow-wrap:anywhere; word-break:break-all; }
+.v2-commit__status .btn { margin-left:var(--space-3); }
+
 /* The v2 Chat's live panel (#522, specs/chat-live-panel.md §5): composed only with the page flag live_panel. Wide, it
  * takes the panel column (chat at most --layout-terminal-max, panel at least --layout-artifact-min); narrower, it follows
  * the conversation in normal flow at full width. The terminal's own chart panel, when open, keeps the column. */
@@ -16249,9 +16258,15 @@ return Object.freeze({ attach, NEXT });
  * specs/workbench.md §5 (#523): register a strategy, make a belief live, attach sizing as a new strategy version.
  *
  * It shows exactly what freezes (the draft's fields, verbatim and in order), says that a change is a new version that
- * keeps its own record, and says that the platform recommends no stake. It calls no backend: a press dispatches one
- * bubbling CustomEvent named EVENT, whose frozen detail is a commit-intent/1 (below), and #518 and #523 wire the
- * listener later. The draft is a sample, and the detail says so. */
+ * keeps its own record, and says that the platform recommends no stake. A press dispatches one bubbling CustomEvent
+ * named EVENT, whose frozen detail is a commit-intent/1 (below).
+ * A sample moment (the B journeys' drafts) calls nothing, and its detail says sample. A live moment (#523 2b,
+ * specs/workbench.md 11.4) is built from api.workbench_review's card: it also shows the digest, and Confirm calls the
+ * page's confirm (api.workbench_commit with the reviewed digest). A stale confirmation (SQLSTATE 40001) registers
+ * nothing and offers Review again; any other failure offers Try again, with the same request. Keep as draft sends
+ * nothing. Its words follow the outcome (specs/workbench.md 11.4): the review's before Confirm, the answer's
+ * record_started after it. Only a new Record starts now, at wealth 1; promotion and an already registered version
+ * keep their existing Record, its history and its current wealth. */
 const V2Commit = (() => {
 "use strict";
 const EVENT = "v2-commit";
@@ -16273,6 +16288,11 @@ const ACTS = Object.freeze({
     consequence: "Attaching a sizing rule changes the strategy: what freezes is the version above, sizing included, and its record starts now.",
     button: "Register the new version",
   }),
+  side_by_side: Object.freeze({
+    heading: "Run it side by side",
+    consequence: "Running it side by side freezes this exact version with its own record, which starts now. What is live keeps running and keeps its record.",
+    button: "Run side by side",
+  }),
 });
 const NEW_VERSION = "A change is a new version, with its own record; this one keeps its record, good or bad.";
 const NO_STAKE = "The platform recommends no stake.";
@@ -16280,47 +16300,71 @@ const STATUS = Object.freeze({
   commit: "Not registered yet: registration arrives with #518/#523.",
   keep_draft: "Kept as draft. Nothing was registered.",
 });
+/* A live moment's words after Confirm. */
+const LIVE = Object.freeze({
+  confirming: "Confirming…",
+  registered: "Registered. Its record starts now, at wealth ",
+  stale: "This changed after you reviewed it (stale confirmation, 40001), so nothing was registered. Review it again.",
+  failed: "Could not confirm, and nothing is known to be registered. Try again sends the same request, so it cannot register twice.",
+  identical: "Identical content is already registered, so nothing was registered: a registration never restarts at wealth 1.",
+});
+/* An existing Record, per review outcome: the words before Confirm, after it, and the chip after it. */
+const EXISTING = Object.freeze({
+  reuses_record: Object.freeze({ before: ["Making it live keeps its existing Record, ", ": its history and current wealth are kept, and nothing restarts."],
+    done: ["Made live. It keeps Record ", ", registration ", ": its history and current wealth are kept, and nothing restarts."], chip: "Live", outcome: "kept" }),
+  already_registered: Object.freeze({ before: ["This version is already registered as Record ", ": confirming changes nothing, and its history and current wealth are kept."],
+    done: ["Already registered as Record ", ", registration ", ". Nothing changed: its history and current wealth are kept."], chip: "Registered", outcome: "already" }),
+});
 
 function freezeRows(fields) {
   return Object.freeze(fields.map(([label, value]) => Object.freeze([String(label), String(value)])));
 }
 /* The event's detail, from the draft and the rows shown. */
-function intent(draft, decision, frozen) {
+function intent(draft, decision, frozen, answer) {
   return Object.freeze({
     schema: SCHEMA, act: draft.act, decision,
     subject: Object.freeze({ kind: draft.kind, lineage: draft.lineage, version: draft.version, name: draft.name }),
-    frozen, sample: true,
+    frozen, sample: !draft.live, ...(answer ? { record: answer.record } : {}),
   });
 }
 
-/* One commit moment for one draft. `dom` is V2Readers.dom(document); `badge` is the sample badge. Returns the node and
- * a small controller; dispose() removes its listeners. */
-function create(dom, draft, badge) {
+/* One commit moment for one draft. `dom` is V2Readers.dom(document); `badge` is the sample badge. `live`, for a live
+ * moment, is { digest, outcome, record, confirm, again }: the review's outcome, the existing Record's id when the
+ * version is registered (or null), confirm() resolving to api.workbench_commit's answer, and again() re-reviewing.
+ * Returns the node and a small controller; dispose() removes its listeners. */
+function create(dom, draft, badge, live) {
   const act = ACTS[draft.act];
   if (!act) throw new Error("unknown commit act " + draft.act);
-  const { el } = dom;
+  const { el, put } = dom;
   const removers = [];
   const listen = (node, type, fn) => { node.addEventListener(type, fn); removers.push(() => node.removeEventListener(type, fn)); };
   const blockers = Object.freeze([...(draft.blockers || [])]);
+  const existing = live ? EXISTING[live.outcome] || null : null;
+  const recordCode = (id, attr) => el("code", { "data-live": "", [attr]: "" }, id);
   let done = null;
 
   const list = el("dl", { class: "v2-commit__rows", "data-commit": "frozen" },
-    draft.fields.map(([label, value]) => [el("dt", {}, label), el("dd", { "data-sample": "", "data-rule": "" }, value)]));
+    draft.fields.map(([label, value]) => [el("dt", {}, label), el("dd", live ? { "data-live": "", "data-rule": "" } : { "data-sample": "", "data-rule": "" }, value)]));
   const commit = el("button", { type: "button", class: "btn btn--primary v2-commit__btn", "data-commit": "commit" }, act.button);
   const keep = el("button", { type: "button", class: "btn v2-commit__btn", "data-commit": "keep" }, "Keep as draft");
   /* Fixed copy (STATUS), whose issue numbers are not figures. */
   const status = el("p", { class: "v2-commit__status", role: "status", "data-commit": "status", "data-fixed": "", hidden: true });
   const root = el("section", { class: "v2-commit", "data-commit-act": draft.act, "aria-label": act.heading },
     el("div", { class: "v2-commit__head" },
-      el("div", { class: "v2-commit__title" }, el("h2", { "data-sample": "", "data-name": "" }, draft.name), el("span", { class: "chip", "data-commit": "state" }, "Draft · not registered")),
-      badge()),
-    el("div", { class: "v2-commit__freeze" }, el("h3", { class: "eyebrow" }, "What freezes"), list),
+      el("div", { class: "v2-commit__title" }, el("h2", { [live ? "data-live" : "data-sample"]: "", "data-name": "" }, draft.name),
+        el("span", { class: "chip", "data-commit": "state" }, existing ? "Registered" : "Draft · not registered")),
+      live ? null : badge()),
+    el("div", { class: "v2-commit__freeze" }, el("h3", { class: "eyebrow" }, "What freezes"), list,
+      live ? el("p", { class: "v2-small v2-commit__digest", "data-commit": "digest" }, "Review digest ",
+        el("code", { "data-live": "", "data-digest": "" }, live.digest)) : null),
     blockers.length ? el("div", { class: "v2-commit__blocked", "data-commit": "blockers" },
       el("span", { class: "v2-commit__blocked-title" }, "Needs input before it can be committed"),
-      el("ul", {}, blockers.map((b) => el("li", { "data-sample": "" }, b)))) : null,
+      el("ul", {}, blockers.map((b) => el("li", { [live ? "data-live" : "data-sample"]: "" }, b)))) : null,
     el("div", { class: "v2-commit__act" },
       el("span", { class: "v2-commit__heading" }, act.heading),
-      el("p", { "data-commit": "consequence" }, act.consequence, " ", NEW_VERSION),
+      el("p", { "data-commit": "consequence" }, ...(existing
+        ? [existing.before[0], live.record ? recordCode(live.record, "data-existing-record") : "(not listed)", existing.before[1]]
+        : [act.consequence]), " ", NEW_VERSION),
       el("p", { class: "v2-commit__nostake", "data-commit": "no-stake" }, NO_STAKE),
       el("div", { class: "v2-commit__buttons" }, commit, keep),
       status));
@@ -16332,8 +16376,37 @@ function create(dom, draft, badge) {
     if (done || (decision === "commit" && (blockers.length || commit.disabled))) return;
     done = decision;
     commit.disabled = true; keep.disabled = true;
+    if (live && decision === "commit") { confirm(); return; }
     status.textContent = STATUS[decision]; status.hidden = false;
     root.dispatchEvent(new CustomEvent(EVENT, { bubbles: true, detail: intent(draft, decision, shown()) }));
+  }
+  /* A live Confirm: the page's request, then what happened, in words. A retry is the same request. */
+  const action = (label, key, fn) => { const b = el("button", { type: "button", class: "btn", "data-commit": key }, label); listen(b, "click", fn); return b; };
+  function confirm() {
+    status.hidden = false; status.removeAttribute("data-fixed"); put(status, LIVE.confirming);
+    live.confirm().then((answer) => {
+      const ordinal = el("span", { "data-live": "", "data-count": "" }, String(answer.ordinal));
+      /* The answer decides: a Record that did not start is an existing one, whatever the review expected. */
+      const kept = answer.record_started === true ? null : existing || EXISTING.already_registered;
+      if (kept) {
+        root.querySelector('[data-commit="state"]').textContent = kept.chip;
+        root.dataset.outcome = kept.outcome;
+        put(status, kept.done[0], recordCode(answer.record, "data-record"), kept.done[1], ordinal, kept.done[2]);
+        root.dispatchEvent(new CustomEvent(EVENT, { bubbles: true, detail: intent(draft, "commit", shown(), answer) }));
+        return;
+      }
+      root.querySelector('[data-commit="state"]').textContent = "Registered";
+      root.dataset.outcome = "registered";
+      put(status, LIVE.registered, el("span", { "data-fixed": "" }, "1"), ". Record ", el("code", { "data-live": "", "data-record": "" }, answer.record),
+        ", registration ", ordinal, ".");
+      root.dispatchEvent(new CustomEvent(EVENT, { bubbles: true, detail: intent(draft, "commit", shown(), answer) }));
+    }, (error) => {
+      const stale = !!error && error.code === "40001";
+      if (error && error.code === "23505") { root.dataset.outcome = "identical"; put(status, LIVE.identical); return; }
+      root.dataset.outcome = stale ? "stale" : "failed";
+      put(status, stale ? LIVE.stale : LIVE.failed, " ", stale ? action("Review again", "review-again", () => live.again())
+        : action("Try again", "try-again", () => confirm()));
+    });
   }
   listen(commit, "click", () => press("commit"));
   listen(keep, "click", () => press("keep_draft"));
@@ -16341,14 +16414,15 @@ function create(dom, draft, badge) {
     dispose: () => removers.splice(0).forEach((remove) => remove()) };
 }
 
-return Object.freeze({ EVENT, SCHEMA, ACTS, NEW_VERSION, NO_STAKE, STATUS, create });
+return Object.freeze({ EVENT, SCHEMA, ACTS, NEW_VERSION, NO_STAKE, STATUS, LIVE, EXISTING, create });
 })();
 
-/* The Record page (#528 B1, specs/v2-shell-b.md, "The Record page"). Every figure on it is a sample, shaped as #520's
- * proposed owner-bound readers would answer: api.record_read per registration and game (one record-report/1), and
- * api.record_profile per game. The page formats those fields and computes no statistic. It reads nothing.
- * ctx.recordSource is where #518's reader plugs in, with the same answers; the router passes none, so the page draws
- * V2Samples.record, under the badge.
+/* The Record page (#528 B1, specs/v2-shell-b.md, "The Record page"; #523 2b, specs/workbench.md section 11). It draws
+ * #520's owner-bound answers: api.record_read per registration and game (one record-report/1), and api.record_profile
+ * per game, for the registrations api.workbench_registrations lists (2a). The page formats those fields and computes
+ * no statistic. V2Record.source(ctx) is ctx.recordSource when a caller passes one (the B journeys pass the samples),
+ * and otherwise the reader source below, which reads through V2Readers under the signed-in user's own token. The
+ * logged-bets tiles stay a labelled sample: no reader lists a logged_bets Record until #516 registers one.
  *
  * The truth line before #517 (Program Control's ruling on #528, 6305815618): no figure derived from the fair line is
  * shown as a number. Under #520's definitions that is CLV and the evidence in every game (E1's null is
@@ -16380,8 +16454,15 @@ const REASONS = Object.freeze({
   not_evaluated: "not evaluated in this game",
   ineligible_component: "withheld: a registered item has no evidence in this game",
   capital_overflow: "withheld: capital overflow",
+  no_sizing_rule: "unavailable: no sizing rule attached, so Record wealth is not inferred",
 });
+/* A registration with no report in this game yet: its Record counts at 1 (#520's members, absence not_evaluated). */
+const STARTS = "starts at 1, no report yet";
 const reason = (code) => REASONS[code] || "absent: " + code;
+/* A failed read, in words. A signed-out reader is sent to sign in by the page; the rest is said where it happened. */
+const readFailure = (error) => error && (error.status === 404 || error.code === "PGRST202")
+  ? "The Workbench and Record readers are not available on this database yet." : V2Readers.limited(error) ? "Limit reached, try later."
+  : "Could not be read.";
 /* The ruling, by field and game: true where the figure is derived from the fair line. */
 const fairDerived = (field, game) => field === "clv" || field === "evidence" || field === "profile" ||
   (game !== "money" && (field === "roi" || field === "wealth" || field === "drawdown" || field === "average"));
@@ -16389,7 +16470,8 @@ const signed = (x, dp, unit) => { const s = Math.abs(x).toFixed(dp); return (Num
 const pct = (x) => signed(x * 100, 1, "%");
 const fall = (x) => { const s = (x * 100).toFixed(0); return (Number(s) === 0 ? "" : MINUS) + s + "%"; };
 const day = (iso) => new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" }).format(new Date(iso));
-const KINDS = Object.freeze({ logged_bets: "you", strategy: "strategy · paper", belief: "belief" });
+const KINDS = Object.freeze({ logged_bets: "you", strategy: "strategy · paper · simulated", belief: "belief" });
+const LIFECYCLE = Object.freeze({ live: "live", side_by_side: "side by side", retired: "retired", resumed: "resumed" });
 
 /* The samples as a source: the three answers the page asks for. */
 function sampleSource(S) {
@@ -16401,23 +16483,121 @@ function sampleSource(S) {
   });
 }
 
-/* The page context's Record source: #518's reader once it plugs in (ctx.recordSource), until then the samples. The
- * Workbench reads through the same one, so the two screens cannot disagree about a registration. */
-const source = (ctx) => ctx.recordSource || sampleSource(V2Samples.record);
+/* The readers as a source (specs/workbench.md 11.1, 11.2): #530's three questions, and the Workbench's artifact, drafts,
+ * review and commit. Every call is an api.* reader through V2Readers' client, under the signed-in user's own token; an
+ * answer of the wrong shape is refused. A source with review is live; one without is a sample source. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const KIND_SET = new Set(["belief", "strategy"]);
+function refuse(what) { throw new Error("The " + what + " answer was not what the reader documents."); }
+function registrationsAnswer(x) {
+  if (!x || x.schema !== "workbench-registrations/1" || !Array.isArray(x.registrations)) refuse("registrations");
+  for (const r of x.registrations) {
+    if (!r || typeof r.record !== "string" || !UUID.test(r.lineage) || !Number.isSafeInteger(r.version) || r.version < 1 ||
+        !Number.isSafeInteger(r.ordinal) || r.ordinal < 1 || !KIND_SET.has(r.kind) || !LIFECYCLE[r.lifecycle] ||
+        !Number.isFinite(Date.parse(r.registered_at)) || typeof r.name !== "string") refuse("registrations");
+  }
+  return x.registrations;
+}
+function readerSource(ctx) {
+  const env = sectionEnvironment(document.documentElement, ctx);
+  const api = V2Readers.client(env, ctx.session, ctx.config).scope();
+  const versions = new Map();
+  /* The cut is the client's clock, never earlier than a registration this page has just been told of. */
+  let cut = null, floor = 0;
+  const now = () => new Date(Math.max(Date.now(), floor)).toISOString();
+  function artifact(id, version) {
+    const key = id + "/" + version;
+    if (!versions.has(key)) {
+      versions.set(key, api.rpc("get_artifact", { p_id: id, p_as_of: now(), p_version: version }).then((a) => {
+        if (!a || a.id !== id || a.version !== version || !a.body || !Array.isArray(a.inputs)) refuse("artifact");
+        return a;
+      }));
+    }
+    return versions.get(key);
+  }
+  async function sizing(a) {
+    const ref = a.inputs.find((i) => i.kind === "sizing_rule");
+    if (!ref) return null;
+    const rule = await artifact(ref.id, ref.version);
+    return { name: rule.body.name, method: rule.body.method };
+  }
+  async function registrations() {
+    cut = now();
+    const list = registrationsAnswer(await api.rpc("workbench_registrations", { p_cut: cut }));
+    return Promise.all(list.map(async (r) => {
+      const a = await artifact(r.lineage, r.version);
+      return { id: r.record, name: r.name, kind: r.kind, ordinal: r.ordinal, registered_at: r.registered_at, retired_at: null,
+        retired: r.lifecycle === "retired", lifecycle: r.lifecycle, lineage: r.lineage, version: r.version, act: r.act,
+        body: a.body, inputs: a.inputs, sizing: r.kind === "strategy" ? await sizing(a) : null, live: true };
+    }));
+  }
+  /* The latest version of each belief and strategy lineage that is not registered: the drafts to review. */
+  async function drafts(regs) {
+    const registered = new Set(regs.map((r) => r.lineage + "/" + r.version));
+    const out = [];
+    for (const kind of ["belief", "strategy"]) {
+      const page = await api.rpc("list_artifacts", { p_as_of: now(), p_kind: kind, p_limit: 100, p_offset: 0 });
+      if (!page || !Array.isArray(page.artifacts)) refuse("drafts");
+      for (const d of page.artifacts) {
+        if (d.kind !== kind || !UUID.test(d.id) || registered.has(d.id + "/" + d.version)) continue;
+        const a = await artifact(d.id, d.version);
+        out.push({ lineage: d.id, version: d.version, kind, name: a.body.name, body: a.body, inputs: a.inputs,
+          sizing: kind === "strategy" ? await sizing(a) : null,
+          predecessor: regs.some((r) => r.lineage === d.id && r.version < d.version) });
+      }
+    }
+    return out;
+  }
+  const logged = V2Samples.record;
+  return Object.freeze({
+    live: true,
+    get cut() { return cut; },
+    registrations,
+    read: (id, game) => api.rpc("record_read", { p_id: id, p_game: game, p_cut: cut }),
+    profile: (game) => api.rpc("record_profile", { p_game: game, p_cut: cut }),
+    artifact, drafts,
+    review: (id, version, act) => api.rpc("workbench_review", { p_artifact: id, p_version: version, p_act: act }),
+    async commit(key, id, version, act, digest) {
+      const answer = await api.rpc("workbench_commit", { p_idempotency_key: key, p_artifact: id, p_version: version,
+        p_act: act, p_digest: digest });
+      if (!answer || answer.schema !== "workbench-commit/1" || typeof answer.record !== "string") refuse("commit");
+      floor = Math.max(floor, Date.parse(answer.registered_at) || 0);
+      return answer;
+    },
+    /* The logged-bets tiles' labelled sample (specs/workbench.md 11.3). */
+    loggedBets: (game) => ({ registration: logged.registrations.find((r) => r.kind === "logged_bets") || null,
+      read: logged.reads["logged-bets"] ? logged.reads["logged-bets"][game] || null : null }),
+    dispose: () => env.cleanup(),
+  });
+}
+
+/* The page context's Record source: a caller's (ctx.recordSource), else the readers. The Workbench reads through the
+ * same one, so the two screens cannot disagree about a registration. A context with no reader configuration (no
+ * session or address) draws the samples. */
+const source = (ctx) => ctx.recordSource || (ctx.config && ctx.session ? readerSource(ctx) : sampleSource(V2Samples.record));
 
 let mounted = null;
 function unmount() { if (mounted) { mounted(); mounted = null; } }
 function mount(root, ctx) {
   if (mounted) throw new Error("record page already mounted");
   const source = V2Record.source(ctx);
+  /* A live page draws the readers' answers: only its sample sections (the logged-bets tiles, the chart's frame) carry
+   * the badge. A page on a sample source carries it on every section, as before. */
+  const live = !!source.review;
   const { el, put, svg } = V2Readers.dom(document);
   const badge = () => ctx.sampleBadge();
-  const sample = (...kids) => el("span", { "data-sample": "" }, ...kids);
+  const sampleOnly = () => (live ? null : badge());
+  /* A sample figure is [data-sample]; on a live page the same figure is the reader's, [data-live]. */
+  const SRC = live ? "data-live" : "data-sample";
+  /* The logged-bets tiles are a sample on every page: while they draw, every figure is [data-sample]. */
+  let drawingSample = false;
+  const src = () => (drawingSample ? "data-sample" : SRC);
+  const sample = (...kids) => el("span", { [src()]: "" }, ...kids);
   const fixed = (text) => el("span", { "data-fixed": "" }, text);
-  const count = (n) => el("span", { "data-sample": "", "data-count": "" }, String(n));
+  const count = (n) => el("span", { [src()]: "", "data-count": "" }, String(n));
   const removers = [];
   const listen = (node, type, fn) => { node.addEventListener(type, fn); removers.push(() => node.removeEventListener(type, fn)); };
-  mounted = () => { removers.splice(0).forEach((remove) => remove()); root.replaceChildren(); };
+  mounted = () => { removers.splice(0).forEach((remove) => remove()); if (!ctx.recordSource) source.dispose?.(); root.replaceChildren(); };
   let game = "money", epoch = 0;
 
   const buttons = GAMES.map(([key, label]) => {
@@ -16435,7 +16615,7 @@ function mount(root, ctx) {
   };
   put(root, el("div", { class: "v2-record", "data-record": "page" },
     el("div", { class: "v2-record__head" },
-      el("h1", { id: "v2-record-title" }, "Your record"), slots.since, badge(),
+      el("h1", { id: "v2-record-title" }, "Your record"), slots.since, sampleOnly(),
       el("div", { class: "v2-record__toggle", role: "group", "aria-label": "Score against" }, buttons)),
     el("section", { class: "v2-record__mine", "aria-label": "Your logged bets" },
       el("div", { class: "v2-card__head" }, slots.tilesFor, badge()), slots.tiles),
@@ -16445,7 +16625,7 @@ function mount(root, ctx) {
         el("span", { class: "v2-small v2-record__note" }, "Log scale · evidence stays valid however often you look"), badge()),
       slots.chart),
     el("section", { class: "v2-record__all", "aria-labelledby": "v2-record-rows-h" },
-      el("div", { class: "v2-card__head" }, el("h2", { id: "v2-record-rows-h", class: "v2-record__h2" }, "Everything you've registered"), badge()),
+      el("div", { class: "v2-card__head" }, el("h2", { id: "v2-record-rows-h", class: "v2-record__h2" }, "Everything you've registered"), sampleOnly()),
       el("div", { class: "v2-table-scroll" },
         el("table", { class: "v2-table v2-record__table", "data-record": "table" },
           el("thead", {}, el("tr", {}, ["Item", "Kind", "Wealth", "ROI", "Evidence", "Rounds", "Drawdown"].map((h) => el("th", { scope: "col" }, h)))),
@@ -16454,8 +16634,8 @@ function mount(root, ctx) {
       el("p", { class: "v2-small" }, "Only bets logged before kickoff count. Bets placed off-platform aren't here. Wealth is a measurement index that starts at ",
         fixed("1"), ", not an account balance."))));
 
-  const absent = (code) => el("span", { class: "v2-record__absent", "data-sample": "", "data-absence": code }, reason(code));
-  const mark = (cls) => el("span", { class: cls, "data-sample": "", "data-mark": "" }, MARK);
+  const absent = (code) => el("span", { class: "v2-record__absent", [src()]: "", "data-absence": code }, reason(code));
+  const mark = (cls) => el("span", { class: cls, [src()]: "", "data-mark": "" }, MARK);
 
   /* ---------- the five tiles: the logged-bets registration's report in this game ---------- */
   function tile(key, title, body, sub, risk) {
@@ -16470,7 +16650,11 @@ function mount(root, ctx) {
     return [figure(show(value)), sub];
   }
   function tiles(mine, report) {
-    slots.tilesFor.textContent = "Your logged bets · " + GAME_NAMES[game];
+    drawingSample = true;
+    try { drawTiles(mine, report); } finally { drawingSample = false; }
+  }
+  function drawTiles(mine, report) {
+    slots.tilesFor.textContent = "Your logged bets · " + GAME_NAMES[game] + (live ? " · sample until #516 registers your logged bets" : "");
     if (!mine || !report) {
       put(slots.tiles, el("div", { class: "empty", "data-tile": "none" }, mine ? "No " + GAME_NAMES[game] + " record for your logged bets yet." : "No logged bets yet."));
       return;
@@ -16516,13 +16700,17 @@ function mount(root, ctx) {
   function rows(regs, reads) {
     put(slots.rows, regs.map((r, i) => {
       const a = reads[i];
-      const kind = [KINDS[r.kind] || r.kind, r.retired_at ? [" · retired ", el("span", { "data-sample": "", "data-date": "" }, day(r.retired_at))] : []];
+      const kind = [KINDS[r.kind] || r.kind, r.retired_at ? [" · retired ", el("span", { "data-sample": "", "data-date": "" }, day(r.retired_at))]
+        : r.live ? [" · ", el("span", { "data-lifecycle": r.lifecycle }, LIFECYCLE[r.lifecycle])] : []];
       /* #520's label, verbatim: fixed copy per kind, never a result */
       const head = [el("td", { class: "v2-record__item" }, el("span", { "data-sample": "", "data-name": "" }, r.name),
+        r.live ? el("span", { class: "v2-dim", "data-version": "" }, " · v" + r.version) : null,
         a ? el("span", { class: "v2-small v2-record__label-row", "data-fixed": "" }, a.summary.label) : null),
         el("td", { class: "v2-record__kind", "data-label": "Kind" }, kind)];
-      const cells = !a ? [el("td", { colspan: "5", "data-col": "none" }, sample(r.kind === "belief"
-        ? "No " + GAME_NAMES[game] + " record: a belief is scored on Skill" : "No " + GAME_NAMES[game] + " record yet"))] : (() => {
+      const cells = !a ? [el("td", { colspan: "5", "data-col": "none" }, r.kind === "belief" && game !== "skill"
+        ? sample("No " + GAME_NAMES[game] + " record: a belief is scored on Skill")
+        : !r.live ? sample("No " + GAME_NAMES[game] + " record yet")
+        : r.kind === "strategy" && !r.sizing ? absent("no_sizing_rule") : el("span", { "data-fixed": "", "data-starts": "" }, STARTS))] : (() => {
         const s = a.summary, e = s.evidence;
         const value = (field, absence, v, show) => v === null ? absent(absence) : fairDerived(field, game) ? mark("v2-mark") : sample(show(v));
         return [
@@ -16533,7 +16721,7 @@ function mount(root, ctx) {
           el("td", { "data-col": "drawdown", "data-label": "Drawdown" }, value("drawdown", null, s.max_drawdown, fall)),
         ];
       })();
-      return el("tr", { "data-record-row": r.id, class: r.retired_at ? "v2-record__retired" : null }, head, cells);
+      return el("tr", { "data-record-row": r.id, class: r.retired_at || r.retired ? "v2-record__retired" : null }, head, cells);
     }));
   }
 
@@ -16550,7 +16738,7 @@ function mount(root, ctx) {
     put(slots.profile, weighted,
       el("div", { class: "v2-record__average", "data-profile": "average" },
         "Equal average of wealth over all ", count(p.n_registered), " registered, retired included: ",
-        fair ? mark("num v2-mark") : el("span", { class: "num", "data-sample": "" }, p.descriptive_average === null ? "absent" : p.descriptive_average.toFixed(2)),
+        fair ? mark("num v2-mark") : el("span", { class: "num", [SRC]: "" }, p.descriptive_average === null ? "absent" : p.descriptive_average.toFixed(2)),
         " · ", p.average_label, ", without the badge.", fair ? [" The ", GAME_NAMES[game], " wealth ", fixed(PENDING), "."] : [],
         " An item with no record in this game counts at wealth ", fixed("1"), "."));
   }
@@ -16558,27 +16746,46 @@ function mount(root, ctx) {
   async function draw() {
     const at = ++epoch, g = game;
     buttons.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.game === g)));
-    const regs = [...await source.registrations()].sort((a, b) => a.ordinal - b.ordinal);
-    const [reads, prof] = await Promise.all([Promise.all(regs.map((r) => source.read(r.id, g))), source.profile(g)]);
+    let regs, reads, prof;
+    try {
+      regs = [...await source.registrations()].sort((a, b) => a.ordinal - b.ordinal);
+      [reads, prof] = await Promise.all([Promise.all(regs.map((r) => source.read(r.id, g))), source.profile(g)]);
+    } catch (error) {
+      if (at !== epoch) return;
+      if (error && error.signedOut) { ctx.signedOut(); return; }
+      put(slots.rows, el("tr", {}, el("td", { colspan: "7", class: "role-error", "data-record": "read-error" }, "Your record: ", readFailure(error))));
+      root.dataset.read = "failed"; root.dataset.state = "ready";
+      return;
+    }
     if (at !== epoch) return;
+    delete root.dataset.read;
     const first = regs.length ? regs.reduce((a, b) => (Date.parse(a.registered_at) <= Date.parse(b.registered_at) ? a : b)) : null;
     put(slots.since, "Private", first ? [" · since ", el("span", { "data-sample": "", "data-date": "" }, day(first.registered_at))] : []);
     const mine = regs.findIndex((r) => r.kind === "logged_bets");
-    tiles(mine >= 0 ? regs[mine] : null, mine >= 0 ? reads[mine] : null);
+    if (live) { const logged = source.loggedBets(g); tiles(logged.registration, logged.read); }
+    else tiles(mine >= 0 ? regs[mine] : null, mine >= 0 ? reads[mine] : null);
     if (regs.length) chart(regs); else put(slots.chart);
     rows(regs, reads);
     profile(prof);
     root.dataset.state = "ready";
   }
 
+  /* A live page redraws when a commit moment anywhere in the document registers something (#523 2b). */
+  if (live) listen(document, V2Commit.EVENT, (event) => { if (event.detail && event.detail.record) draw(); });
   return { open: () => draw(), unmount, state: () => ({ game }) };
 }
 
-return Object.freeze({ mount, unmount, source, GAMES, REASONS, STRONG, MARK, PENDING, fairDerived });
+return Object.freeze({ mount, unmount, source, sampleSource, readerSource, GAMES, REASONS, STRONG, MARK, PENDING, STARTS, KINDS,
+  LIFECYCLE, fairDerived, readFailure });
 })();
 
-/* The Workbench (#528 B2, specs/v2-shell-b.md, "The Workbench"): beliefs, how the selected belief is built, strategies,
- * and the Builder, as layout only. Every figure is a sample. A registration and its figures come through the Record's
+/* The Workbench (#528 B2, specs/v2-shell-b.md, "The Workbench"; #523 2b, specs/workbench.md section 11).
+ * On a live source (the router's: V2Record.readerSource) it draws the owner's real lineages: every belief and strategy
+ * registration from api.workbench_registrations (retired kept), each version's body from api.get_artifact, the
+ * unregistered drafts from api.list_artifacts, each registration's Record report from api.record_read, and the commit
+ * moment from api.workbench_review and api.workbench_commit. Paper is labelled simulated. The Builder stays layout
+ * only (2c). The rest of this comment describes the sample view, which a source without review draws (the B journeys).
+ * In the sample view every figure is a sample. A registration and its figures come through the Record's
  * own source (V2Record.source: ctx.recordSource, until then V2Samples.record), its Skill report for a belief and its
  * Money report for a strategy, so the Workbench and the Record never disagree. A figure
  * derived from the fair line (CLV, the evidence "vs market") shows the mark until #517, by the Record's rule
@@ -16598,25 +16805,29 @@ function unmount() { if (mounted) { mounted(); mounted = null; } }
 function mount(root, ctx) {
   if (mounted) throw new Error("workbench already mounted");
   const W = V2Samples.workbench, D = V2Samples.drafts, source = V2Record.source(ctx);
+  const live = !!source.review, SRC = live ? "data-live" : "data-sample";
   const dom = V2Readers.dom(document), { el, put, svg } = dom;
   const badge = () => ctx.sampleBadge();
-  const sample = (...kids) => el("span", { "data-sample": "" }, ...kids);
-  const named = (name) => el("span", { "data-sample": "", "data-name": "" }, name);
+  const sample = (...kids) => el("span", { [SRC]: "" }, ...kids);
+  const named = (name) => el("span", { [SRC]: "", "data-name": "" }, name);
   const fixed = (text) => el("span", { "data-fixed": "" }, text);
   const MARK = V2Record.MARK, PENDING = V2Record.PENDING;
-  const absent = (code) => el("span", { "data-sample": "", "data-absence": code }, V2Record.REASONS[code] || "absent: " + code);
-  const mark = (label) => el("span", { "data-sample": "", "data-mark": "" }, label ? label + " " + MARK : MARK);
+  const absent = (code) => el("span", { [SRC]: "", "data-absence": code }, V2Record.REASONS[code] || "absent: " + code);
+  const mark = (label) => el("span", { [SRC]: "", "data-mark": "" }, label ? label + " " + MARK : MARK);
   /* Every listener belongs to one drawing: a redraw releases the last one's, as unmount does. */
   const removers = [];
   const listen = (node, type, fn) => { node.addEventListener(type, fn); removers.push(() => node.removeEventListener(type, fn)); };
   const release = () => removers.splice(0).forEach((remove) => remove());
   let commits = [];
   const dropCommits = () => { commits.splice(0).forEach((c) => c.dispose()); };
-  mounted = () => { dropCommits(); release(); root.replaceChildren(); };
+  mounted = () => { dropCommits(); release(); if (!ctx.recordSource) source.dispose?.(); root.replaceChildren(); };
   let view = "overview", selected = null, reviewing = null, record = { regs: [], reads: {} };
+  /* The live view's lineages: registrations, each one's Record report in its game, and the unregistered drafts. */
+  let lv = { regs: [], reads: {}, drafts: [] };
 
   /* The registrations, with each one's Skill and Money answers, read once per open. */
   async function load() {
+    if (live) return loadLive();
     const regs = [...await source.registrations()];
     const reads = {};
     await Promise.all(regs.map(async (r) => { reads[r.id] = { skill: await source.read(r.id, "skill"), money: await source.read(r.id, "money") }; }));
@@ -16628,6 +16839,7 @@ function mount(root, ctx) {
    * one it lacks gives way to the first belief it has, in this page's order, and with none to the draft. The draft is
    * the page's own, so it is kept. */
   const reconcile = () => {
+    if (live) { reconcileLive(); return; }
     if (selected !== "draft" && !registration(selected)) selected = (W.beliefs.find((b) => registration(b.id)) || { id: "draft" }).id;
   };
   /* the evidence is measured against the fair line: its absence's words, or the mark */
@@ -16728,6 +16940,7 @@ function mount(root, ctx) {
       el("p", { class: "v2-small" }, "Layout only: the Builder agent is not connected yet."), c.node);
   }
   function overview() {
+    if (live) return liveOverview();
     return el("div", { class: "v2-wb", "data-workbench": "overview" },
       el("div", { class: "v2-wb__main" },
         el("div", { class: "v2-wb__head" }, el("h1", { id: "v2-workbench-title" }, "Workbench"),
@@ -16739,7 +16952,7 @@ function mount(root, ctx) {
   /* ---------- the Builder: words to a registered strategy (the commit moment mockup) ---------- */
   function back() {
     const b = el("button", { type: "button", class: "btn btn--ghost", "data-workbench": "back" }, "← Workbench");
-    listen(b, "click", () => { view = "overview"; reviewing = null; draw(); });
+    listen(b, "click", () => { view = "overview"; reviewing = null; if (live) reload(); else draw(); });
     return b;
   }
   function moment(key) {
@@ -16777,8 +16990,179 @@ function mount(root, ctx) {
         moment(B.draft)));
   }
   function review() {
+    if (live) return liveReview();
     return el("div", { class: "v2-wb v2-wb--review", "data-workbench": "review" },
       el("div", { class: "v2-wb__review" }, el("div", { class: "v2-wb__bar" }, back()), moment(reviewing)));
+  }
+
+  /* ---------- the live view (specs/workbench.md 11.5) ---------- */
+  const GAME_OF = { belief: "skill", strategy: "money" };
+  const RULE = [["universe", "Universe"], ["watch_window", "Watch window"], ["trigger", "Trigger"], ["filter", "Filter"],
+    ["action", "Action"], ["stake", "Stake"]];
+  const ROLE = { model: "model", job: "model", forecast: "model", belief: "model", target_set: "data", dataset: "data",
+    settlement: "data", analysis: "data" };
+  const BLOCKERS = { newer_version_exists: "A newer version of this draft exists: review that one.",
+    act_not_for_kind: "This act does not apply to this kind of item.",
+    attach_sizing_needs_a_sizing_rule: "Attaching sizing needs a sizing rule in this version.",
+    attach_sizing_needs_a_registered_strategy: "Attaching sizing needs an earlier registered version of this strategy.",
+    retired_resume_instead: "This version is registered and retired: resume it instead of registering it again." };
+  const blockerWords = (code) => BLOCKERS[code] || (code.startsWith("identical_content:")
+    ? "Identical to " + code.slice(18) + ", which is already registered: its record keeps running, so this cannot start a fresh one."
+    : code.startsWith("needs_input:")
+    ? "Needs input: " + ((RULE.find(([k]) => k === code.slice(12)) || [null, code.slice(12)])[1]) + "." : "Blocked: " + code + ".");
+  const OUTCOMES = { reuses_record: "Making it live keeps its existing record, losses included: nothing restarts.",
+    already_registered: "Already registered: confirming changes nothing." };
+  const starts = () => el("span", { "data-fixed": "", "data-starts": "" }, V2Record.STARTS);
+  const versioned = (item) => [named(item.name), el("span", { class: "v2-dim", "data-version": "" }, " · v" + item.version)];
+  const liveReport = (r) => (lv.reads[r.id] && lv.reads[r.id][GAME_OF[r.kind]] && lv.reads[r.id][GAME_OF[r.kind]].summary) || null;
+  async function loadLive() {
+    const regs = [...await source.registrations()].sort((a, b) => a.ordinal - b.ordinal);
+    const reads = {};
+    await Promise.all(regs.map(async (r) => { reads[r.id] = { [GAME_OF[r.kind]]: await source.read(r.id, GAME_OF[r.kind]) }; }));
+    lv = { regs, reads, drafts: await source.drafts(regs) };
+  }
+  const reload = () => loadLive().then(() => { reconcileLive(); draw(); }, (error) => failed(error));
+  const beliefKeys = () => [...lv.regs.filter((r) => r.kind === "belief").map((r) => "reg:" + r.id),
+    ...lv.drafts.filter((d) => d.kind === "belief").map((d) => "draft:" + d.lineage)];
+  function reconcileLive() { const keys = beliefKeys(); if (!keys.includes(selected)) selected = keys[0] || null; }
+  function selectedBelief() {
+    if (!selected) return null;
+    return selected.startsWith("reg:") ? lv.regs.find((r) => "reg:" + r.id === selected) : lv.drafts.find((d) => "draft:" + d.lineage === selected);
+  }
+  function reviewButton(label, key, target) {
+    const b = el("button", { type: "button", class: "btn", "data-review": key, "data-review-act": target.act }, label);
+    listen(b, "click", () => { reviewing = target; view = "review"; draw(); });
+    return b;
+  }
+  function liveBeliefs() {
+    const pick = (key, item) => {
+      const b = el("button", { type: "button", class: "v2-wb__pick", "data-belief": key, "aria-pressed": String(key === selected) }, versioned(item));
+      listen(b, "click", () => { selected = key; draw(); });
+      return b;
+    };
+    const rows = lv.regs.filter((r) => r.kind === "belief").map((r) => {
+      const s = liveReport(r), key = "reg:" + r.id;
+      return el("tr", { "data-belief-row": key, "data-record": r.id, class: (key === selected ? "v2-wb__selected" : "") + (r.retired ? " v2-wb__retired" : "") },
+        el("td", { class: "v2-wb__name" }, pick(key, r)), el("td", { class: "v2-wb__prices", "data-label": "Prices" }, sample(r.body.prices)),
+        el("td", { "data-col": "rounds", "data-label": "Rounds" }, s ? el("span", { [SRC]: "", "data-count": "" }, String(s.rounds)) : starts()),
+        el("td", { "data-col": "evidence", "data-label": "Vs market (skill)" }, s ? evidence(s, null) : el("span", { "data-fixed": "" }, "no evaluated rounds yet")),
+        el("td", { "data-col": "status", "data-label": "Status" }, el("span", { class: r.lifecycle === "retired" ? "v2-wb__status" : "chip chip--model", "data-lifecycle": r.lifecycle },
+          V2Record.LIFECYCLE[r.lifecycle]),
+          r.lifecycle === "side_by_side" ? [" ", reviewButton("Review to make live", "make_live", { id: r.lineage, version: r.version, act: "make_live" })] : []));
+    });
+    for (const d of lv.drafts.filter((x) => x.kind === "belief")) {
+      const key = "draft:" + d.lineage;
+      rows.push(el("tr", { "data-belief-row": key, class: key === selected ? "v2-wb__selected" : null },
+        el("td", { class: "v2-wb__name" }, pick(key, d)), el("td", { class: "v2-wb__prices", "data-label": "Prices" }, sample(d.body.prices)),
+        el("td", { "data-col": "rounds", "data-label": "Rounds" }, el("span", { "data-fixed": "" }, "no record until it is registered")),
+        el("td", { "data-col": "evidence", "data-label": "Vs market (skill)" }, el("span", { "data-fixed": "" }, "no record until it is registered")),
+        el("td", { "data-col": "status", "data-label": "Status" }, el("span", { class: "v2-wb__status", "data-lifecycle": "draft" }, "draft"), " ",
+          reviewButton("Review to make live", "make_live", { id: d.lineage, version: d.version, act: "make_live" }), " ",
+          reviewButton("Review side by side", "side_by_side", { id: d.lineage, version: d.version, act: "side_by_side" }))));
+    }
+    return el("section", { class: "v2-wb__section", "aria-labelledby": "v2-wb-beliefs-h", "data-workbench": "beliefs" },
+      el("div", { class: "v2-card__head" },
+        el("div", { class: "v2-wb__title" }, el("span", { "aria-hidden": "true", class: "v2-swatch v2-swatch--model" }),
+          el("h2", { id: "v2-wb-beliefs-h" }, "Beliefs"), el("span", { class: "v2-dim" }, "models that price outcomes"))),
+      rows.length ? el("div", { class: "v2-table-scroll" }, el("table", { class: "v2-table v2-wb__table" },
+        el("thead", {}, el("tr", {}, ["Belief", "Prices", "Rounds", "Vs market (skill)", "Status"].map((h) => el("th", { scope: "col" }, h)))),
+        el("tbody", {}, rows))) : el("p", { class: "empty", "data-workbench": "no-beliefs" }, "No beliefs yet. Ask the Builder for one."),
+      el("p", { class: "v2-small", "data-workbench": "vs-market-pending" }, "Vs market ", fixed(PENDING), ": it is measured against the fair line."));
+  }
+  function liveGraph() {
+    const b = selectedBelief();
+    if (!b) return el("section", { class: "v2-card", "data-workbench": "graph", "data-graph-for": "" }, el("p", { class: "v2-dim" }, "Select a belief to see how it is built."));
+    const parts = [...b.inputs.map((i) => [ROLE[i.kind] || "data", i.kind + " · v" + i.version]), ["model", b.body.representation + " distribution"]];
+    const nodes = [];
+    parts.forEach(([role, label], i) => {
+      if (i) nodes.push(el("span", { "aria-hidden": "true", class: "v2-wb__arrow" }, "→"));
+      nodes.push(el("div", { class: "v2-wb__node v2-wb__node--" + role, "data-node": label, "data-role": role },
+        el("span", { class: "v2-wb__role" }, role), sample(label)));
+    });
+    return el("section", { class: "v2-card", "aria-labelledby": "v2-wb-graph-h", "data-workbench": "graph", "data-graph-for": selected },
+      el("div", { class: "v2-card__head" }, el("h2", { id: "v2-wb-graph-h", class: "v2-wb__h2" }, versioned(b), " · how it's built")),
+      el("div", { class: "v2-wb__graph" }, nodes),
+      el("p", { class: "v2-dim v2-wb__p" }, "Its components are the exact versions its version cites, ending in what it outputs. Fit cut ",
+        el("span", { [SRC]: "", "data-date": "" }, b.body.fit_cut), "."));
+  }
+  function ruleList(body) {
+    return el("dl", { class: "v2-wb__rule-list", "data-workbench": "rule" },
+      RULE.map(([key, label]) => [el("dt", {}, label), el("dd", { [SRC]: "", "data-rule": key }, body.rule[key])]));
+  }
+  const sizingLine = (item) => el("p", { class: "v2-small", "data-workbench": "sizing" }, "Sizing rule: ",
+    item.sizing ? el("span", { [SRC]: "", "data-name": "" }, item.sizing.name + " · " + item.sizing.method) : el("span", { "data-fixed": "", "data-sizing": "none" }, "Not supplied"));
+  const PAPER = "Paper: simulated at captured prices. It never enters your logged money.";
+  function liveStrategies() {
+    const cards = lv.regs.filter((r) => r.kind === "strategy").map((r) => {
+      const s = liveReport(r);
+      const figures = s ? [s.roi.value === null ? absent(s.roi.absence) : sample("simulated ROI " + signed(s.roi.value * 100, 1, "%")),
+        s.clv.value === null ? absent(s.clv.absence) : mark("CLV"), evidence(s, "evidence")]
+        : [!r.sizing ? absent("no_sizing_rule") : starts()];
+      const state = r.lifecycle === "retired" ? "retired" : "paper · simulated · " + (r.lifecycle === "side_by_side" ? "side by side" : r.lifecycle === "resumed" ? "resumed" : "running");
+      return el("div", { class: "v2-wb__card" + (r.retired ? " v2-wb__retired" : ""), "data-strategy": r.id, "data-lifecycle": r.lifecycle },
+        el("div", { class: "v2-wb__card-head" }, el("span", { class: "v2-wb__card-name" }, versioned(r)),
+          el("span", { class: "v2-dim", "data-workbench": "state" }, state)),
+        ruleList(r.body), sizingLine(r),
+        el("div", { class: "v2-wb__figures", "data-col": "money" }, figures),
+        el("span", { class: "v2-small", "data-workbench": "paper" }, PAPER),
+        el("span", { class: "v2-small" }, "The fair line ", fixed(PENDING), ", and with it CLV and evidence."));
+    });
+    for (const d of lv.drafts.filter((x) => x.kind === "strategy")) {
+      const sized = d.predecessor && d.sizing;
+      cards.push(el("div", { class: "v2-wb__card", "data-strategy-draft": d.lineage, "data-lifecycle": "draft" },
+        el("div", { class: "v2-wb__card-head" }, el("span", { class: "v2-wb__card-name" }, versioned(d)),
+          el("span", { class: "v2-dim", "data-workbench": "state" }, "draft · paper · simulated once registered")),
+        ruleList(d.body), sizingLine(d),
+        sized ? reviewButton("Review to attach sizing", "attach_sizing", { id: d.lineage, version: d.version, act: "attach_sizing" })
+          : reviewButton("Review to register", "register", { id: d.lineage, version: d.version, act: "register" })));
+    }
+    const ask = el("button", { type: "button", class: "v2-wb__ask", "data-workbench": "ask-builder" }, "+ Ask the Builder for a new strategy");
+    listen(ask, "click", () => { view = "build"; draw(); });
+    return el("section", { class: "v2-wb__section", "aria-labelledby": "v2-wb-str-h", "data-workbench": "strategies" },
+      el("div", { class: "v2-card__head" },
+        el("div", { class: "v2-wb__title" }, el("span", { "aria-hidden": "true", class: "v2-swatch v2-wb__swatch--strategy" }),
+          el("h2", { id: "v2-wb-str-h" }, "Strategies"), el("span", { class: "v2-dim" }, "rules that act at market prices, registered before they're scored"))),
+      el("div", { class: "v2-wb__cards" }, cards, ask));
+  }
+  function liveOverview() {
+    return el("div", { class: "v2-wb", "data-workbench": "overview", "data-live": "" },
+      el("div", { class: "v2-wb__main" },
+        el("div", { class: "v2-wb__head" }, el("h1", { id: "v2-workbench-title" }, "Workbench"),
+          el("span", { class: "v2-dim" }, "What you believe, and what you do about it. Agents build both.")),
+        liveBeliefs(), liveGraph(), liveStrategies()),
+      builder());
+  }
+  /* One live commit moment per review, with one idempotency key: Try again resends it; Review again starts another. */
+  function liveReview() {
+    const target = reviewing, key = crypto.randomUUID();
+    const holder = el("div", { class: "v2-wb__review", "data-workbench": "review-live" }, el("div", { class: "v2-wb__bar" }, back()),
+      el("p", { class: "v2-dim" }, "Reading the review…"));
+    source.review(target.id, target.version, target.act).then((card) => {
+      if (reviewing !== target || !holder.isConnected) return;
+      const draft = { act: target.act, kind: card.subject.kind, lineage: card.subject.lineage, version: card.subject.version,
+        name: card.subject.name, fields: card.frozen, blockers: card.blockers.map(blockerWords), live: true };
+      /* A registered version's existing Record, for the words before Confirm (specs/workbench.md 11.4). */
+      const registered = lv.regs.find((r) => r.lineage === card.subject.lineage && r.version === card.subject.version);
+      const moment = V2Commit.create(dom, draft, badge, { digest: card.digest, outcome: card.outcome,
+        record: registered ? registered.id : null,
+        confirm: () => source.commit(key, target.id, target.version, target.act, card.digest),
+        /* Review again reads the lineage afresh: a newer version, if the Builder saved one, is the one reviewed. */
+        again: () => loadLive().then(() => {
+          reconcileLive();
+          const latest = lv.drafts.find((d) => d.lineage === target.id);
+          reviewing = { ...target, version: latest ? latest.version : target.version }; view = "review"; draw();
+        }, (error) => { put(holder, el("p", { class: "role-error", "data-workbench": "review-error" }, V2Readers.sentence(error))); }) });
+      commits.push(moment);
+      put(holder, el("div", { class: "v2-wb__bar" }, back()),
+        OUTCOMES[card.outcome] ? el("p", { class: "v2-small", "data-workbench": "outcome", "data-outcome": card.outcome }, OUTCOMES[card.outcome]) : null,
+        moment.node);
+      holder.dataset.digest = card.digest;
+    }, (error) => {
+      if (reviewing !== target || !holder.isConnected) return;
+      put(holder, el("div", { class: "v2-wb__bar" }, back()), el("p", { class: "role-error", "data-workbench": "review-error" },
+        "Could not read the review. ", error && error.status === 404 ? "There is no such draft of yours." : V2Readers.sentence(error)));
+    });
+    return el("div", { class: "v2-wb v2-wb--review", "data-workbench": "review" }, holder);
   }
 
   function draw() {
@@ -16788,7 +17172,13 @@ function mount(root, ctx) {
     root.dataset.view = view;
     root.dataset.state = "ready";
   }
-  return { open: () => load().then(() => { reconcile(); draw(); }), unmount, state: () => ({ view, selected, reviewing, listeners: removers.length }) };
+  /* A failed read is drawn where it happened; a signed-out reader is sent to sign in. */
+  const failed = (error) => {
+    if (error && error.signedOut) { ctx.signedOut(); return; }
+    put(root, el("p", { class: "role-error", "data-workbench": "read-error" }, "The Workbench: ", V2Record.readFailure(error)));
+    root.dataset.read = "failed"; root.dataset.state = "ready";
+  };
+  return { open: () => load().then(() => { reconcile(); draw(); }).catch(failed), unmount, state: () => ({ view, selected, reviewing, listeners: removers.length }) };
 }
 
 return Object.freeze({ mount, unmount, NOT_CONNECTED });
