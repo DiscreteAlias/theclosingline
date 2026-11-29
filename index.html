@@ -14976,14 +14976,32 @@ function mount(root, ctx) {
     };
   }
 
+  /* Resolves false when the question was NOT sent, true when its request went out. The composer
+   * holds the draft, untouched, until the session is good and the request is going out (#591): the
+   * turn is claimed (`sending`) before the session check, and the composer is read-only while that
+   * check runs, so nothing is typed over a question nobody has accepted yet, a second submit is
+   * refused and kept, and a refused send has nothing to restore. `draft` is the composer's exact text
+   * at submit (send runs synchronously from the submit handler): only that is cleared, and only if it
+   * is still what the composer holds, so text that got there some other way is never erased
+   * (rv592a round 1). */
   async function send(text) {
-    if (shellContextBusy) { setStatus("Working context is still being selected. Wait before sending.", true); return; }
-    if (sending) return;
-    /* Refused, the session is over and the page is on its way to the sign-in page; unreachable, the
-     * status already says so. Either way this turn is not sent. */
-    if (!(await refreshIfNeeded())) return;
+    const draft = $("input").value;
+    if (shellContextBusy) { setStatus("Working context is still being selected. Wait before sending.", true); return false; }
+    if (sending) return false;
     sending = true;
     $("send").disabled = true;
+    $("input").readOnly = true;
+    let usable = false;
+    try {
+      /* Refused, the session is over and the page is on its way to the sign-in page; unreachable, the
+       * status already says so. Either way this turn is not sent and the draft is still there. */
+      usable = await refreshIfNeeded();
+    } finally {
+      $("input").readOnly = false;
+      if (!usable) { sending = false; $("send").disabled = shellContextBusy; }
+    }
+    if (!usable) return false;
+    if ($("input").value === draft) $("input").value = "";
     if (!keepBusy) withdrawKeep();
     addMessage("user", text, new Date().toISOString());
     const answerBody = addMessage("assistant", "", null);
@@ -15087,6 +15105,7 @@ function mount(root, ctx) {
       sending = false;
       $("send").disabled = false;
     }
+    return true;
   }
 
   /* ---------- chrome ---------- */
@@ -15146,7 +15165,17 @@ function mount(root, ctx) {
       e.preventDefault();
       const text = $("input").value.trim();
       if (!text) return;
-      $("input").value = "";
+      /* A question typed while a reply streams, or while the working context is being chosen, is
+       * not sent. The draft stays where it is and the status says why: clearing it first lost it
+       * (#591). The guard is `sending || shellContextBusy`, the two things send() refuses on. */
+      /* While the session is being checked the composer holds the question being sent: it is not a draft to keep. */
+      if (sending) {
+        setStatus($("input").readOnly ? "Your last question is still being sent. Wait for it before sending another."
+          : "A reply is still coming. Your question is kept; send it when this one ends.", true);
+        return;
+      }
+      if (shellContextBusy) { setStatus("Working context is still being selected. Your question is kept.", true); return; }
+      /* The draft is cleared by send(), once the request is accepted, never here (#591). */
       send(text);
     });
     $("input").addEventListener("keydown", (e) => {
@@ -16237,15 +16266,119 @@ function attach(root, chat, ctx) {
   const observer = new MutationObserver(() => {
     if (queued) return;
     queued = true;
-    queueMicrotask(() => { queued = false; place(); });
+    queueMicrotask(() => { queued = false; place(); settle(); if (note && chat.busy()) dropNote(); });
   });
   /* The send button's disabled flag is the terminal's last act when an answer ends; the status line's class says how. */
   observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["disabled", "class"] });
   place();
+
+  /* #584 2c-2 (specs/workbench.md 13.6): the Workbench version attached to the next question, when the router gives
+   * this layer one (the page switch workbench_chat). Without that, nothing below is ever drawn.
+   * One reference at a time, shown over the composer until its question is sent or it is removed. The router calls
+   * attachReference from a Workbench card's "Ask in Chat", and gives takeReference to the terminal, which asks it once
+   * as it builds a question's request. What leaves is the kind, the id and the version, and no text of the object: the
+   * server reads the stored version itself. The name is shown as text. A suggested question only fills the composer;
+   * sending it is the user's act. A question that fails (the terminal marks its status line "bad", as place() reads it)
+   * was not answered, so its reference comes back over the composer for the retry; a question that finishes takes its
+   * reference with it for good.
+   * A question the function refuses because it carried a reference (the router is told the refusal's code, and calls
+   * referenceRefused) is different: the function reads no reference now, so attaching it again would promise what
+   * cannot happen. The layer says so over the composer in plain words, and puts the question's text back in the
+   * composer, unless the user has typed something else there since. The row goes when the next question is sent.
+   * That refusal revokes every reference for the document's life (#590 fix round 2): one attached while the refused
+   * question was pending is taken off the next question at once and named in the same row, and from then on the
+   * layer attaches nothing and hands the terminal nothing, whoever asks.
+   * The router attaches nothing until the function has said it accepts a reference (specs/workbench.md 14.6).
+   * [D] The two questions 13.6 names. "How has it scored?" is offered only for a registered version: a draft has no
+   * Record to read. */
+  const SUGGEST = [{ key: "how", text: "How does my model work?" }, { key: "scored", text: "How has it scored?", registered: true }];
+  const KINDS = ["belief", "strategy"], UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  let held = null, chip = null, sent = null, refused = false, note = null, revoked = false, also = null;
+  function dropReference() {
+    held = null;
+    if (chip) { chip.remove(); chip = null; }
+  }
+  function dropNote() {
+    if (note) { note.remove(); note = null; }
+  }
+  function attachReference(reference) {
+    const r = reference || {};
+    if (!KINDS.includes(r.kind) || !UUID.test(r.id) || !Number.isSafeInteger(r.version) || r.version < 1) throw new Error("That is not a Workbench reference.");
+    /* Revoked: nothing is attached, and the caller is told so. */
+    if (revoked) return false;
+    dropReference();
+    dropNote();
+    /* The name and the registered flag are kept to draw the row again after a failed send; neither is ever sent. */
+    held = { kind: r.kind, id: r.id, version: r.version, name: typeof r.name === "string" ? r.name : "", registered: r.registered === true };
+    const remove = el("button", { type: "button", class: "v2-next__btn", "data-v2-reference-remove": "", "aria-label": "Remove the attached " + r.kind }, "Remove");
+    remove.addEventListener("click", () => dropReference());
+    const asks = SUGGEST.filter((q) => !q.registered || r.registered === true).map((q) => {
+      const b = el("button", { type: "button", class: "v2-next__btn", "data-v2-suggest": q.key }, q.text);
+      b.addEventListener("click", () => ctx.prefill(q.text));
+      return b;
+    });
+    chip = el("div", { class: "v2-next", "data-v2-reference": r.kind + ":" + r.id + ":" + r.version, role: "group", "aria-label": "Attached to your next question" },
+      el("span", { "data-v2-reference-label": "" }, "Asking about your " + r.kind + " ",
+        el("strong", { "data-name": "" }, typeof r.name === "string" ? r.name : ""), el("span", { "data-version": "" }, " · v" + r.version),
+        ". It goes with your next question only."),
+      asks, remove);
+    $("chat-composer").before(chip);
+    return true;
+  }
+  function takeReference(text) {
+    if (revoked || !held) return {};
+    const out = { workbench: { kind: held.kind, id: held.id, version: held.version } };
+    /* The question's text is kept beside the reference until the send ends; it is never sent from here. */
+    sent = { reference: held, text: typeof text === "string" ? text : "" };
+    refused = false;
+    dropReference();
+    return out;
+  }
+  /* The function refused the question in flight because it carried a reference: it reads none now. Every reference
+   * goes. settle() says the sent one was refused once the send ends; one attached since is dropped here, and the same
+   * row names it. */
+  function referenceRefused() {
+    revoked = true;
+    if (sent) refused = true;
+    also = held;
+    dropReference();
+  }
+  function sayRefused(r, text) {
+    dropNote();
+    const words = ["Chat cannot read your " + r.kind + " ",
+      el("strong", { "data-name": "" }, r.name), el("span", { "data-version": "" }, " · v" + r.version),
+      " right now, so that question was not answered. Your question is back in the box below: send it to ask without the " + r.kind + "."];
+    if (also) words.push(el("span", { "data-v2-reference-also": also.kind + ":" + also.id + ":" + also.version }, " Your " + also.kind + " ",
+      el("strong", { "data-name": "" }, also.name), el("span", { "data-version": "" }, " · v" + also.version), " was taken off your next question as well."));
+    also = null;
+    note = el("div", { class: "v2-next", "data-v2-reference-refused": r.kind + ":" + r.id + ":" + r.version, role: "alert" },
+      el("span", { "data-v2-reference-label": "" }, words));
+    $("chat-composer").before(note);
+    const input = $("chat-input");
+    if (text && input && !input.value.trim()) ctx.prefill(text);
+  }
+  /* The send that took the reference has ended (the terminal is no longer busy). Finished: the reference went with
+   * its question. Refused for its reference: the layer says so and keeps the question. Failed otherwise: the reference
+   * is attached again, unless the user attached another meanwhile. */
+  function settle() {
+    if (!sent || chat.busy()) return;
+    const back = sent, was = refused;
+    sent = null;
+    refused = false;
+    if (!$("chat-status")?.classList.contains("bad")) return;
+    if (was) sayRefused(back.reference, back.text);
+    else if (!held) attachReference(back.reference);
+  }
   return {
+    attachReference, takeReference, referenceRefused,
     detach() {
       observer.disconnect();
       empty.remove();
+      sent = null;
+      refused = false;
+      also = null;
+      dropNote();
+      dropReference();
       for (const r of root.querySelectorAll("[data-v2-next]")) r.remove();
     },
   };
@@ -16498,6 +16631,18 @@ function registrationsAnswer(x) {
   }
   return x.registrations;
 }
+/* 062's "Used in" (specs/workbench.md 13.6): the owner's versions of one kind that cite one version directly, newest
+ * first, at most 100 with their full count. An answer for another version or kind, or of another shape, is refused. */
+function usedInAnswer(x, id, version, kind) {
+  if (!x || x.schema !== "workbench-used-in/1" || x.kind !== kind || !x.subject || x.subject.id !== id || x.subject.version !== version ||
+      !Number.isSafeInteger(x.total) || !Array.isArray(x.items) || x.items.length > 100 || x.items.length > x.total) refuse("used-in");
+  for (const i of x.items) {
+    if (!i || i.kind !== kind || !UUID.test(i.id) || !Number.isSafeInteger(i.version) || i.version < 1 ||
+        (i.name !== null && typeof i.name !== "string") || (i.record !== null && typeof i.record !== "string") ||
+        (i.lifecycle !== null && typeof i.lifecycle !== "string")) refuse("used-in");
+  }
+  return { kind, total: x.total, items: x.items.map((i) => ({ id: i.id, version: i.version, name: i.name, record: i.record, lifecycle: i.lifecycle })) };
+}
 function readerSource(ctx) {
   const env = sectionEnvironment(document.documentElement, ctx);
   const api = V2Readers.client(env, ctx.session, ctx.config).scope();
@@ -16564,6 +16709,9 @@ function readerSource(ctx) {
       floor = Math.max(floor, Date.parse(answer.registered_at) || 0);
       return answer;
     },
+    /* Read only when the user asks (the Workbench's "Used in"), at the clock of the asking. */
+    usedIn: async (id, version, kind) => usedInAnswer(
+      await api.rpc("workbench_used_in", { p_artifact: id, p_version: version, p_kind: kind, p_cut: now() }), id, version, kind),
     /* The logged-bets tiles' labelled sample (specs/workbench.md 11.3). */
     loggedBets: (game) => ({ registration: logged.registrations.find((r) => r.kind === "logged_bets") || null,
       read: logged.reads["logged-bets"] ? logged.reads["logged-bets"][game] || null : null }),
@@ -16820,7 +16968,8 @@ function mount(root, ctx) {
   const release = () => removers.splice(0).forEach((remove) => remove());
   let commits = [];
   const dropCommits = () => { commits.splice(0).forEach((c) => c.dispose()); };
-  mounted = () => { dropCommits(); release(); if (!ctx.recordSource) source.dispose?.(); root.replaceChildren(); };
+  let alive = true;
+  mounted = () => { alive = false; dropCommits(); release(); if (!ctx.recordSource) source.dispose?.(); root.replaceChildren(); };
   let view = "overview", selected = null, reviewing = null, record = { regs: [], reads: {} };
   /* The live view's lineages: registrations, each one's Record report in its game, and the unregistered drafts. */
   let lv = { regs: [], reads: {}, drafts: [] };
@@ -17034,6 +17183,76 @@ function mount(root, ctx) {
     listen(b, "click", () => { reviewing = target; view = "review"; draw(); });
     return b;
   }
+  /* #584 2c-2 (specs/workbench.md 13.6, "From the Workbench to Chat"). All of it is drawn only when the router hands
+   * this page askAbout, which it does under the page switch workbench_chat. "Ask in Chat" opens Chat with this version
+   * attached to the next question, by its kind, lineage and version: the server reads the stored version itself. "Used
+   * in" lists the versions that cite this one directly, and is read only when asked. Neither draws a simulated position,
+   * a captured price or any per-decision row.
+   * The page switch alone draws "Used in", which reads the database. "Ask in Chat" needs more (specs/workbench.md
+   * 14.6): it is drawn only after the function has said it accepts a reference, which ctx.chatAccepts asks. It starts
+   * undrawn, is drawn on a yes, and is taken away when the router says the answer has changed (chatChanged). A redraw
+   * for it is made on the overview alone: the Builder and a review hold what the user is doing. */
+  const wired = typeof ctx.askAbout === "function";
+  let chatOn = false;
+  function learnChat() {
+    if (!wired || typeof ctx.chatAccepts !== "function") return;
+    ctx.chatAccepts().then((ok) => {
+      if (!alive || (ok === true) === chatOn) return;
+      chatOn = ok === true;
+      if (view === "overview" && root.dataset.state === "ready" && root.dataset.read !== "failed") draw();
+    }, () => {});
+  }
+  function askButton(item, registered) {
+    const b = el("button", { type: "button", class: "btn btn--ghost", "data-ask-chat": item.kind + ":" + item.lineage + ":" + item.version }, "Ask in Chat");
+    listen(b, "click", () => ctx.askAbout({ kind: item.kind, id: item.lineage, version: item.version, name: item.name, registered }));
+    return b;
+  }
+  const asking = (item, registered) => (chatOn ? [" ", askButton(item, registered)] : []);
+  const USED = [["strategy", "Strategies that cite this version: "], ["forecast", "Forecasts made from this version: "]];
+  const USED_FAILURE = { not_found: "This version was not found.", unavailable: "Used in is not available on this database yet.", failed: "Could not be read." };
+  const usedName = (i, kind) => named(i.name === null ? kind + " " + i.id.slice(0, 8) : i.name);
+  const usedList = (a, label) => [
+    el("p", { "data-used-in-kind": a.kind, "data-total": a.total }, label, el("span", { [SRC]: "", "data-count": "" }, String(a.total))),
+    a.items.length ? el("ul", { "data-used-in-items": a.kind }, a.items.map((i) => el("li", { "data-used-item": i.id + "/" + i.version },
+      usedName(i, a.kind), el("span", { class: "v2-dim", "data-version": "" }, " · v" + i.version),
+      i.lifecycle || a.kind === "strategy" ? el("span", { class: "v2-dim", "data-lifecycle": i.lifecycle || "draft" }, " · " + (i.lifecycle ? V2Record.LIFECYCLE[i.lifecycle] || i.lifecycle : "draft")) : null))) : null,
+    a.total > a.items.length ? el("p", { class: "v2-dim", [SRC]: "", "data-used-in-more": a.kind }, "Showing " + a.items.length + " of " + a.total) : null];
+  /* One version's "Used in": its button, and the place its answer is drawn. Each click reads again. */
+  function usedIn(item) {
+    const key = item.lineage + "/" + item.version;
+    const holder = el("div", { class: "v2-small", "data-used-in": key, "data-state": "closed", "aria-live": "polite" });
+    const button = el("button", { type: "button", class: "btn btn--ghost", "data-used-in-open": key }, "Used in");
+    const read = () => {
+      holder.dataset.state = "reading";
+      put(holder, el("p", { class: "v2-dim" }, "Reading what cites this version…"));
+      Promise.all(USED.map(([kind]) => source.usedIn(item.lineage, item.version, kind))).then((answers) => {
+        if (!holder.isConnected) return;
+        put(holder, answers.map((a, i) => usedList(a, USED[i][1])),
+          answers.every((a) => a.total === 0) ? el("p", { class: "v2-dim", "data-used-in-empty": "" }, "Nothing cites this version yet.") : null);
+        holder.dataset.state = "ready";
+      }, (error) => {
+        if (error && error.signedOut) { ctx.signedOut(); return; }
+        if (!holder.isConnected) return;
+        const code = error && error.code === "PT404" ? "not_found" : error && (error.status === 404 || error.code === "PGRST202") ? "unavailable" : "failed";
+        put(holder, el("p", { class: "role-error", "data-used-in-error": code }, USED_FAILURE[code]));
+        holder.dataset.state = "failed";
+      });
+    };
+    listen(button, "click", read);
+    return { button, holder };
+  }
+  const usedOn = () => wired && typeof source.usedIn === "function";
+  /* The selected belief's "Used in" (its "Ask in Chat" is in its row), and a strategy card's two controls. */
+  function usedBlock(item) {
+    if (!usedOn()) return null;
+    const used = usedIn(item);
+    return el("div", { "data-workbench": "references" }, el("div", { class: "v2-wb__bar" }, used.button), used.holder);
+  }
+  function references(item, registered) {
+    if (!wired || (!chatOn && !usedOn())) return null;
+    const used = usedOn() ? usedIn(item) : { button: null, holder: null };
+    return el("div", { "data-workbench": "references" }, el("div", { class: "v2-wb__bar" }, chatOn ? askButton(item, registered) : null, used.button), used.holder);
+  }
   function liveBeliefs() {
     const pick = (key, item) => {
       const b = el("button", { type: "button", class: "v2-wb__pick", "data-belief": key, "aria-pressed": String(key === selected) }, versioned(item));
@@ -17048,7 +17267,8 @@ function mount(root, ctx) {
         el("td", { "data-col": "evidence", "data-label": "Vs market (skill)" }, s ? evidence(s, null) : el("span", { "data-fixed": "" }, "no evaluated rounds yet")),
         el("td", { "data-col": "status", "data-label": "Status" }, el("span", { class: r.lifecycle === "retired" ? "v2-wb__status" : "chip chip--model", "data-lifecycle": r.lifecycle },
           V2Record.LIFECYCLE[r.lifecycle]),
-          r.lifecycle === "side_by_side" ? [" ", reviewButton("Review to make live", "make_live", { id: r.lineage, version: r.version, act: "make_live" })] : []));
+          r.lifecycle === "side_by_side" ? [" ", reviewButton("Review to make live", "make_live", { id: r.lineage, version: r.version, act: "make_live" })] : [],
+          asking(r, true)));
     });
     for (const d of lv.drafts.filter((x) => x.kind === "belief")) {
       const key = "draft:" + d.lineage;
@@ -17058,7 +17278,7 @@ function mount(root, ctx) {
         el("td", { "data-col": "evidence", "data-label": "Vs market (skill)" }, el("span", { "data-fixed": "" }, "no record until it is registered")),
         el("td", { "data-col": "status", "data-label": "Status" }, el("span", { class: "v2-wb__status", "data-lifecycle": "draft" }, "draft"), " ",
           reviewButton("Review to make live", "make_live", { id: d.lineage, version: d.version, act: "make_live" }), " ",
-          reviewButton("Review side by side", "side_by_side", { id: d.lineage, version: d.version, act: "side_by_side" }))));
+          reviewButton("Review side by side", "side_by_side", { id: d.lineage, version: d.version, act: "side_by_side" }), asking(d, false))));
     }
     return el("section", { class: "v2-wb__section", "aria-labelledby": "v2-wb-beliefs-h", "data-workbench": "beliefs" },
       el("div", { class: "v2-card__head" },
@@ -17083,7 +17303,8 @@ function mount(root, ctx) {
       el("div", { class: "v2-card__head" }, el("h2", { id: "v2-wb-graph-h", class: "v2-wb__h2" }, versioned(b), " · how it's built")),
       el("div", { class: "v2-wb__graph" }, nodes),
       el("p", { class: "v2-dim v2-wb__p" }, "Its components are the exact versions its version cites, ending in what it outputs. Fit cut ",
-        el("span", { [SRC]: "", "data-date": "" }, b.body.fit_cut), "."));
+        el("span", { [SRC]: "", "data-date": "" }, b.body.fit_cut), "."),
+      usedBlock(b));
   }
   function ruleList(body) {
     return el("dl", { class: "v2-wb__rule-list", "data-workbench": "rule" },
@@ -17105,7 +17326,8 @@ function mount(root, ctx) {
         ruleList(r.body), sizingLine(r),
         el("div", { class: "v2-wb__figures", "data-col": "money" }, figures),
         el("span", { class: "v2-small", "data-workbench": "paper" }, PAPER),
-        el("span", { class: "v2-small" }, "The fair line ", fixed(PENDING), ", and with it CLV and evidence."));
+        el("span", { class: "v2-small" }, "The fair line ", fixed(PENDING), ", and with it CLV and evidence."),
+        references(r, true));
     });
     for (const d of lv.drafts.filter((x) => x.kind === "strategy")) {
       const sized = d.predecessor && d.sizing;
@@ -17114,7 +17336,8 @@ function mount(root, ctx) {
           el("span", { class: "v2-dim", "data-workbench": "state" }, "draft · paper · simulated once registered")),
         ruleList(d.body), sizingLine(d),
         sized ? reviewButton("Review to attach sizing", "attach_sizing", { id: d.lineage, version: d.version, act: "attach_sizing" })
-          : reviewButton("Review to register", "register", { id: d.lineage, version: d.version, act: "register" })));
+          : reviewButton("Review to register", "register", { id: d.lineage, version: d.version, act: "register" }),
+        references(d, false)));
     }
     const ask = el("button", { type: "button", class: "v2-wb__ask", "data-workbench": "ask-builder" }, "+ Ask the Builder for a new strategy");
     listen(ask, "click", () => { view = "build"; draw(); });
@@ -17178,7 +17401,10 @@ function mount(root, ctx) {
     put(root, el("p", { class: "role-error", "data-workbench": "read-error" }, "The Workbench: ", V2Record.readFailure(error)));
     root.dataset.read = "failed"; root.dataset.state = "ready";
   };
-  return { open: () => load().then(() => { reconcile(); draw(); }).catch(failed), unmount, state: () => ({ view, selected, reviewing, listeners: removers.length }) };
+  const page = { open: () => load().then(() => { reconcile(); draw(); }).catch(failed), unmount, chatChanged: learnChat,
+    state: () => ({ view, selected, reviewing, listeners: removers.length }) };
+  /* Opening also asks what Chat accepts. The read above starts at once and does not wait for that answer. */
+  return { ...page, open: () => { learnChat(); return page.open(); } };
 }
 
 return Object.freeze({ mount, unmount, NOT_CONNECTED });
@@ -17866,16 +18092,54 @@ async function chatReady() {
   return chat;
 }
 /* Words in Chat's composer, focused. Sending starts an agent turn, which is the user's act. */
+/* False when it could not: the composer is read-only while Chat checks its session for the question it is sending,
+ * and what is in it is that question, not a place to write over. */
 function prefill(text) {
   const input = $("chat-input");
-  if (!input || disposed) return;
+  if (!input || disposed || input.readOnly) return false;
   input.value = text; input.dispatchEvent(new Event("input", { bubbles: true })); input.focus();
+  return true;
 }
+const NOT_TAKEN = "Chat is still sending your last question. Your new one is kept in the Ask bar.";
 /* The ask bar, and a page's "Ask about this": Chat opens with the question in its composer. */
 async function ask(text) {
   navigate("chat", held.thread);
   await chatReady();
-  prefill(text);
+  if (!prefill(text)) giveBack(text);
+}
+/* A question the composer could not take goes back to the Ask bar, whole. If the bar already holds something else, it
+ * waits in a list under the bar, which stays until the reader acts on each entry: a notice is not storage, and
+ * navigating clears it. */
+const heldAsks = [];
+function giveBack(text) {
+  const bar = $("v2-ask-input");
+  if (!bar.value) { bar.value = text; notice(NOT_TAKEN, true); return; }
+  heldAsks.push(text); paintHeldAsks();
+  notice("Chat is still sending your last question. Your new one is kept under the Ask bar.", true);
+}
+function paintHeldAsks() {
+  let box = $("v2-held-asks");
+  if (!heldAsks.length) { if (box) box.remove(); return; }
+  if (!box) {
+    box = document.createElement("div"); box.id = "v2-held-asks"; box.setAttribute("role", "group");
+    box.setAttribute("aria-label", "Questions waiting for Chat"); $("v2-ask").after(box);
+  }
+  const free = !$("v2-ask-input").value;
+  box.replaceChildren(...heldAsks.map((text) => {
+    const row = document.createElement("div"), words = document.createElement("span");
+    const back = document.createElement("button"), drop = document.createElement("button");
+    row.setAttribute("data-held-ask", ""); words.textContent = text;
+    back.type = "button"; back.textContent = "Put back in the Ask bar"; back.disabled = !free;
+    back.title = free ? "" : "The Ask bar holds another question";
+    drop.type = "button"; drop.textContent = "Dismiss";
+    back.addEventListener("click", () => {
+      if ($("v2-ask-input").value) return;
+      heldAsks.splice(heldAsks.indexOf(text), 1); $("v2-ask-input").value = text; paintHeldAsks(); $("v2-ask-input").focus();
+    });
+    drop.addEventListener("click", () => { heldAsks.splice(heldAsks.indexOf(text), 1); paintHeldAsks(); });
+    row.append(words, back, drop);
+    return row;
+  }));
 }
 function unmount() {
   finalTestState.values.clear(); finalTestState.pending.clear(); finalTestState.listeners.clear(); finalTestState.looks.clear();
@@ -17883,6 +18147,7 @@ function unmount() {
   disposed = true; seq++;
   chatLayer?.detach();
   panelLayer?.detach();
+  heldAsks.length = 0; paintHeldAsks();
   removers.splice(0).forEach(remove => remove());
   mounts.forEach(controller => controller.unmount());
   delete $("v2-root").controller;
@@ -17899,10 +18164,14 @@ document.querySelectorAll("#v2-nav [data-screen]").forEach(a => listen(a, "click
   const name = a.dataset.screen;
   navigate(name, name === "chat" ? held.thread : name === "slate" ? held.day : null);
 }));
+listen($("v2-ask-input"), "input", () => { if (heldAsks.length) paintHeldAsks(); });
 listen($("v2-ask"), "submit", event => {
   event.preventDefault();
   const text = $("v2-ask-input").value.trim();
-  if (text) { $("v2-ask-input").value = ""; ask(text).catch(error => notice(error.message, true)); }
+  if (!text) return;
+  /* Not cleared, not sent anywhere, while Chat's composer is spoken for. */
+  if ($("chat-input")?.readOnly) { notice(NOT_TAKEN, true); return; }
+  $("v2-ask-input").value = ""; ask(text).catch(error => notice(error.message, true));
 });
 listen($("v2-signout"), "click", async () => { await mount("chat").signOut(); });
 listen(window, "hashchange", renderRoute);
