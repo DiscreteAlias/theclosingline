@@ -914,6 +914,11 @@ a.v2-pill--link[aria-current="true"] { border-color:var(--color-line-3); backgro
   font-size:var(--font-size-3); }
 .v2-view-card span { flex:1 1 auto; min-width:0; overflow-wrap:anywhere; }
 
+#chat-root [data-v2-reference], #chat-root [data-v2-reference-refused] { margin:0; padding:var(--space-4) 20px var(--space-3); align-items:center; border-top:1px solid var(--color-line-1); }
+#chat-root [data-v2-reference] [data-v2-reference-label] { flex-basis:100%; }
+
+#chat-root [data-v2-builder], #chat-root [data-v2-drafted] { margin:0; padding:var(--space-4) 20px var(--space-3); align-items:center; border-top:1px solid var(--color-line-1); }
+
 
 @media (width <= 600px) {
   .v2-header { padding:var(--space-3) var(--space-4); gap:var(--space-3); }
@@ -14984,6 +14989,16 @@ function mount(root, ctx) {
    * at submit (send runs synchronously from the submit handler): only that is cleared, and only if it
    * is still what the composer holds, so text that got there some other way is never erased
    * (rv592a round 1). */
+  /* #584 2c-2: what the function says it accepts, asked under this session's authorization as a turn is. A
+   * session that is over, and an answer that is not the function's, are no answer. */
+  if (typeof ctx.workbenchCapabilities === "function") ctx.workbenchCapabilities(async () => {
+    if (!(await refreshIfNeeded())) return null;
+    const token = await terminalAuthorization();
+    const response = await fetch(FUNCTION_URL, { method: "POST",
+      headers: { "apikey": SUPABASE_KEY, "Authorization": "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "capabilities" }) });
+    return response.ok ? response.json() : null;
+  });
   async function send(text) {
     const draft = $("input").value;
     if (shellContextBusy) { setStatus("Working context is still being selected. Wait before sending.", true); return false; }
@@ -15076,10 +15091,11 @@ function mount(root, ctx) {
         method: "POST",
         headers: { "apikey": SUPABASE_KEY, "Authorization": "Bearer " + terminalToken,
                    "Content-Type": "application/json", "Accept": "text/event-stream" },
-        body: JSON.stringify(Object.assign({ thread_id: currentThread, message: text }, ctx.sendExtra ? ctx.sendExtra() : {}))
+        body: JSON.stringify(Object.assign({ thread_id: currentThread, message: text }, ctx.sendExtra ? ctx.sendExtra() : {}, ctx.workbenchReference ? ctx.workbenchReference(text) : {}))
       });
       if (!resp.ok) {
         const j = await resp.json().catch(() => ({}));
+        if (ctx.sendRefused) ctx.sendRefused(j.code);
         throw new Error(j.error || ("HTTP " + resp.status));
       }
       const reader = resp.body.getReader();
@@ -16262,11 +16278,21 @@ function attach(root, chat, ctx) {
     if (current) current.remove();
     if (target) target.append(row());
   }
+  /* #584 2c-3: a turn's start and its end, told to the router when it hands this layer the hooks (the page switch
+   * workbench_builder). An end is told only when the turn finished: the terminal marks a failed one on its status line. */
+  let working = false, told = {};
+  function turns() {
+    const now = chat.busy();
+    if (now === working) return;
+    working = now;
+    if (now) { if (told.turnStarted) told.turnStarted(); }
+    else if (told.turnEnded && !$("chat-status")?.classList.contains("bad")) told.turnEnded();
+  }
   let queued = false;
   const observer = new MutationObserver(() => {
     if (queued) return;
     queued = true;
-    queueMicrotask(() => { queued = false; place(); settle(); if (note && chat.busy()) dropNote(); });
+    queueMicrotask(() => { queued = false; place(); settle(); if (note && chat.busy()) dropNote(); turns(); });
   });
   /* The send button's disabled flag is the terminal's last act when an answer ends; the status line's class says how. */
   observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["disabled", "class"] });
@@ -16371,6 +16397,7 @@ function attach(root, chat, ctx) {
   }
   return {
     attachReference, takeReference, referenceRefused,
+    hooks(h) { told = { turnStarted: h && h.turnStarted, turnEnded: h && h.turnEnded }; },
     detach() {
       observer.disconnect();
       empty.remove();
@@ -16472,6 +16499,7 @@ function create(dom, draft, badge, live) {
   const removers = [];
   const listen = (node, type, fn) => { node.addEventListener(type, fn); removers.push(() => node.removeEventListener(type, fn)); };
   const blockers = Object.freeze([...(draft.blockers || [])]);
+  const codes = draft.blocker_codes || [], calls = draft.calls || [], notices = draft.notices || [];
   const existing = live ? EXISTING[live.outcome] || null : null;
   const recordCode = (id, attr) => el("code", { "data-live": "", [attr]: "" }, id);
   let done = null;
@@ -16490,9 +16518,13 @@ function create(dom, draft, badge, live) {
     el("div", { class: "v2-commit__freeze" }, el("h3", { class: "eyebrow" }, "What freezes"), list,
       live ? el("p", { class: "v2-small v2-commit__digest", "data-commit": "digest" }, "Review digest ",
         el("code", { "data-live": "", "data-digest": "" }, live.digest)) : null),
+    /* #584 2c-3: a Builder draft's judgement calls and the review's notices, each the server's own sentence, verbatim. */
+    calls.length ? el("div", { class: "v2-commit__calls", "data-commit": "calls" }, el("h3", { class: "eyebrow" }, "What the Builder chose"),
+      el("ul", {}, calls.map((c) => el("li", { "data-live": "", "data-call": "" }, c)))) : null,
+    notices.map((n) => el("p", { class: "v2-small v2-commit__notice", "data-commit": "notice", "data-live": "" }, n)),
     blockers.length ? el("div", { class: "v2-commit__blocked", "data-commit": "blockers" },
       el("span", { class: "v2-commit__blocked-title" }, "Needs input before it can be committed"),
-      el("ul", {}, blockers.map((b) => el("li", { [live ? "data-live" : "data-sample"]: "" }, b)))) : null,
+      el("ul", {}, blockers.map((b, i) => el("li", { [live ? "data-live" : "data-sample"]: "", "data-blocker": codes[i] }, b)))) : null,
     el("div", { class: "v2-commit__act" },
       el("span", { class: "v2-commit__heading" }, act.heading),
       el("p", { "data-commit": "consequence" }, ...(existing
@@ -16685,13 +16717,17 @@ function readerSource(ctx) {
       if (!page || !Array.isArray(page.artifacts)) refuse("drafts");
       for (const d of page.artifacts) {
         if (d.kind !== kind || !UUID.test(d.id) || registered.has(d.id + "/" + d.version)) continue;
-        const a = await artifact(d.id, d.version);
-        out.push({ lineage: d.id, version: d.version, kind, name: a.body.name, body: a.body, inputs: a.inputs,
-          sizing: kind === "strategy" ? await sizing(a) : null,
-          predecessor: regs.some((r) => r.lineage === d.id && r.version < d.version) });
+        out.push(await draftAt(d.id, d.version, kind, regs));
       }
     }
     return out;
+  }
+  /* One stored version as a draft item. The Builder page reads an earlier version through it when the latest was discarded. */
+  async function draftAt(id, version, kind, regs) {
+    const a = await artifact(id, version);
+    return { lineage: id, version, kind, name: a.body.name, body: a.body, inputs: a.inputs,
+      sizing: kind === "strategy" ? await sizing(a) : null,
+      predecessor: regs.some((r) => r.lineage === id && r.version < version) };
   }
   const logged = V2Samples.record;
   return Object.freeze({
@@ -16700,7 +16736,7 @@ function readerSource(ctx) {
     registrations,
     read: (id, game) => api.rpc("record_read", { p_id: id, p_game: game, p_cut: cut }),
     profile: (game) => api.rpc("record_profile", { p_game: game, p_cut: cut }),
-    artifact, drafts,
+    artifact, drafts, draftAt,
     review: (id, version, act) => api.rpc("workbench_review", { p_artifact: id, p_version: version, p_act: act }),
     async commit(key, id, version, act, digest) {
       const answer = await api.rpc("workbench_commit", { p_idempotency_key: key, p_artifact: id, p_version: version,
@@ -17154,9 +17190,14 @@ function mount(root, ctx) {
     act_not_for_kind: "This act does not apply to this kind of item.",
     attach_sizing_needs_a_sizing_rule: "Attaching sizing needs a sizing rule in this version.",
     attach_sizing_needs_a_registered_strategy: "Attaching sizing needs an earlier registered version of this strategy.",
-    retired_resume_instead: "This version is registered and retired: resume it instead of registering it again." };
+    retired_resume_instead: "This version is registered and retired: resume it instead of registering it again.",
+    discarded: "This draft was discarded, so it cannot be registered." };
   const blockerWords = (code) => BLOCKERS[code] || (code.startsWith("identical_content:")
     ? "Identical to " + code.slice(18) + ", which is already registered: its record keeps running, so this cannot start a fresh one."
+    : code.startsWith("belief_not_registered:")
+    ? "It cites a belief that is not registered yet (" + code.slice(22) + "): register that belief first."
+    : code.startsWith("belief_retired:")
+    ? "It cites a belief that is retired (" + code.slice(15) + "): resume it, or cite another belief."
     : code.startsWith("needs_input:")
     ? "Needs input: " + ((RULE.find(([k]) => k === code.slice(12)) || [null, code.slice(12)])[1]) + "." : "Blocked: " + code + ".");
   const OUTCOMES = { reuses_record: "Making it live keeps its existing record, losses included: nothing restarts.",
@@ -17168,7 +17209,9 @@ function mount(root, ctx) {
     const regs = [...await source.registrations()].sort((a, b) => a.ordinal - b.ordinal);
     const reads = {};
     await Promise.all(regs.map(async (r) => { reads[r.id] = { [GAME_OF[r.kind]]: await source.read(r.id, GAME_OF[r.kind]) }; }));
-    lv = { regs, reads, drafts: await source.drafts(regs) };
+    const drafts = await source.drafts(regs);
+    /* #584 2c-3: a discarded draft is not listed (the review says so; there is no other reader of discards). */
+    lv = { regs, reads, drafts: ctx.builder ? await ctx.builder.keep(drafts, source, regs) : drafts };
   }
   const reload = () => loadLive().then(() => { reconcileLive(); draw(); }, (error) => failed(error));
   const beliefKeys = () => [...lv.regs.filter((r) => r.kind === "belief").map((r) => "reg:" + r.id),
@@ -17193,15 +17236,48 @@ function mount(root, ctx) {
    * undrawn, is drawn on a yes, and is taken away when the router says the answer has changed (chatChanged). A redraw
    * for it is made on the overview alone: the Builder and a review hold what the user is doing. */
   const wired = typeof ctx.askAbout === "function";
-  let chatOn = false;
+  let chatOn = false, builderOn = false, builderStatus = null, pending = null;
   function learnChat() {
     if (!wired || typeof ctx.chatAccepts !== "function") return;
+    const redraw = () => { if (view === "overview" && root.dataset.state === "ready" && root.dataset.read !== "failed") draw(); };
     ctx.chatAccepts().then((ok) => {
       if (!alive || (ok === true) === chatOn) return;
       chatOn = ok === true;
-      if (view === "overview" && root.dataset.state === "ready" && root.dataset.read !== "failed") draw();
+      redraw();
+    }, () => {});
+    /* #584 2c-3: the Builder is drawn on the function's own yes, asked once with Chat's, and taken away with it. */
+    if (ctx.builder) ctx.builder.accepts().then((ok) => {
+      if (!alive || (ok === true) === builderOn) return;
+      builderOn = ok === true;
+      redraw();
     }, () => {});
   }
+  /* The Builder's controls on one version: "Start a strategy from this", and on a draft "Discard". No stake and no
+   * sizing is asked for anywhere here. A discard that fails says why, in this page's own words, and changes nothing. */
+  const BUILDER_FAILURE = { not_found: "This draft was not found.", unavailable: "Discard is not available on this database yet.",
+    failed: "Could not be discarded." };
+  function builderControls(item, registered) {
+    if (!builderOn || !ctx.builder) return null;
+    const start = el("button", { type: "button", class: "btn btn--ghost", "data-builder-start": item.kind + ":" + item.lineage + ":" + item.version }, "Start a strategy from this");
+    listen(start, "click", () => ctx.builder.start({ kind: item.kind, id: item.lineage, version: item.version, name: item.name, registered }));
+    if (registered) return [" ", start];
+    const discard = el("button", { type: "button", class: "btn btn--ghost", "data-builder-discard": item.kind + ":" + item.lineage + ":" + item.version }, "Discard");
+    listen(discard, "click", () => {
+      /* A new attempt clears the last one's sentence, so a sentence on show is always the latest attempt's. */
+      builderStatus = null;
+      root.querySelectorAll("[data-builder-error]").forEach((row) => row.remove());
+      discard.disabled = true;
+      ctx.builder.discard({ lineage: item.lineage, version: item.version }).then(() => { builderStatus = null; reload(); }, (error) => {
+        if (error && error.signedOut) { ctx.signedOut(); return; }
+        if (!alive) return;
+        builderStatus = { code: error && error.builderCode ? error.builderCode : "failed", name: item.name, version: item.version };
+        draw();
+      });
+    });
+    return [" ", start, " ", discard];
+  }
+  const builderStatusRow = () => builderStatus ? el("p", { class: "role-error", role: "status", "data-builder-error": builderStatus.code },
+    BUILDER_FAILURE[builderStatus.code] || BUILDER_FAILURE.failed, " ", el("span", { "data-name": "" }, builderStatus.name), " · v" + builderStatus.version) : null;
   function askButton(item, registered) {
     const b = el("button", { type: "button", class: "btn btn--ghost", "data-ask-chat": item.kind + ":" + item.lineage + ":" + item.version }, "Ask in Chat");
     listen(b, "click", () => ctx.askAbout({ kind: item.kind, id: item.lineage, version: item.version, name: item.name, registered }));
@@ -17268,7 +17344,7 @@ function mount(root, ctx) {
         el("td", { "data-col": "status", "data-label": "Status" }, el("span", { class: r.lifecycle === "retired" ? "v2-wb__status" : "chip chip--model", "data-lifecycle": r.lifecycle },
           V2Record.LIFECYCLE[r.lifecycle]),
           r.lifecycle === "side_by_side" ? [" ", reviewButton("Review to make live", "make_live", { id: r.lineage, version: r.version, act: "make_live" })] : [],
-          asking(r, true)));
+          asking(r, true), builderControls(r, true)));
     });
     for (const d of lv.drafts.filter((x) => x.kind === "belief")) {
       const key = "draft:" + d.lineage;
@@ -17278,7 +17354,8 @@ function mount(root, ctx) {
         el("td", { "data-col": "evidence", "data-label": "Vs market (skill)" }, el("span", { "data-fixed": "" }, "no record until it is registered")),
         el("td", { "data-col": "status", "data-label": "Status" }, el("span", { class: "v2-wb__status", "data-lifecycle": "draft" }, "draft"), " ",
           reviewButton("Review to make live", "make_live", { id: d.lineage, version: d.version, act: "make_live" }), " ",
-          reviewButton("Review side by side", "side_by_side", { id: d.lineage, version: d.version, act: "side_by_side" }), asking(d, false))));
+          reviewButton("Review side by side", "side_by_side", { id: d.lineage, version: d.version, act: "side_by_side" }), asking(d, false),
+          builderControls(d, false))));
     }
     return el("section", { class: "v2-wb__section", "aria-labelledby": "v2-wb-beliefs-h", "data-workbench": "beliefs" },
       el("div", { class: "v2-card__head" },
@@ -17313,21 +17390,27 @@ function mount(root, ctx) {
   const sizingLine = (item) => el("p", { class: "v2-small", "data-workbench": "sizing" }, "Sizing rule: ",
     item.sizing ? el("span", { [SRC]: "", "data-name": "" }, item.sizing.name + " · " + item.sizing.method) : el("span", { "data-fixed": "", "data-sizing": "none" }, "Not supplied"));
   const PAPER = "Paper: simulated at captured prices. It never enters your logged money.";
+  /* #584 2c-3: a strategy at schema version 2 is traded by nothing until 2c-4, on every drawing of its card (the
+   * server's review says the same on the review card). Its state never reads "running". */
+  const NO_TRADE = "Nothing trades this strategy yet: the paper monitor arrives with a later checkpoint. Registering it starts its Record at 1, and no position is taken until then.";
+  const untraded = (r) => !!r.body && r.body.schema === "workbench-strategy/2";
   function liveStrategies() {
     const cards = lv.regs.filter((r) => r.kind === "strategy").map((r) => {
       const s = liveReport(r);
       const figures = s ? [s.roi.value === null ? absent(s.roi.absence) : sample("simulated ROI " + signed(s.roi.value * 100, 1, "%")),
         s.clv.value === null ? absent(s.clv.absence) : mark("CLV"), evidence(s, "evidence")]
         : [!r.sizing ? absent("no_sizing_rule") : starts()];
-      const state = r.lifecycle === "retired" ? "retired" : "paper · simulated · " + (r.lifecycle === "side_by_side" ? "side by side" : r.lifecycle === "resumed" ? "resumed" : "running");
+      const idle = untraded(r);
+      const state = r.lifecycle === "retired" ? "retired" : idle ? "registered · not traded yet" : "paper · simulated · " + (r.lifecycle === "side_by_side" ? "side by side" : r.lifecycle === "resumed" ? "resumed" : "running");
       return el("div", { class: "v2-wb__card" + (r.retired ? " v2-wb__retired" : ""), "data-strategy": r.id, "data-lifecycle": r.lifecycle },
         el("div", { class: "v2-wb__card-head" }, el("span", { class: "v2-wb__card-name" }, versioned(r)),
           el("span", { class: "v2-dim", "data-workbench": "state" }, state)),
         ruleList(r.body), sizingLine(r),
         el("div", { class: "v2-wb__figures", "data-col": "money" }, figures),
-        el("span", { class: "v2-small", "data-workbench": "paper" }, PAPER),
+        idle ? el("span", { class: "v2-small", "data-workbench": "no-trade", "data-fixed": "" }, NO_TRADE)
+          : el("span", { class: "v2-small", "data-workbench": "paper" }, PAPER),
         el("span", { class: "v2-small" }, "The fair line ", fixed(PENDING), ", and with it CLV and evidence."),
-        references(r, true));
+        references(r, true), builderControls(r, true));
     });
     for (const d of lv.drafts.filter((x) => x.kind === "strategy")) {
       const sized = d.predecessor && d.sizing;
@@ -17337,14 +17420,15 @@ function mount(root, ctx) {
         ruleList(d.body), sizingLine(d),
         sized ? reviewButton("Review to attach sizing", "attach_sizing", { id: d.lineage, version: d.version, act: "attach_sizing" })
           : reviewButton("Review to register", "register", { id: d.lineage, version: d.version, act: "register" }),
-        references(d, false)));
+        references(d, false), builderControls(d, false)));
     }
     const ask = el("button", { type: "button", class: "v2-wb__ask", "data-workbench": "ask-builder" }, "+ Ask the Builder for a new strategy");
-    listen(ask, "click", () => { view = "build"; draw(); });
+    listen(ask, "click", () => { if (builderOn && ctx.builder) ctx.builder.start(null); else { view = "build"; draw(); } });
     return el("section", { class: "v2-wb__section", "aria-labelledby": "v2-wb-str-h", "data-workbench": "strategies" },
       el("div", { class: "v2-card__head" },
         el("div", { class: "v2-wb__title" }, el("span", { "aria-hidden": "true", class: "v2-swatch v2-wb__swatch--strategy" }),
           el("h2", { id: "v2-wb-str-h" }, "Strategies"), el("span", { class: "v2-dim" }, "rules that act at market prices, registered before they're scored"))),
+      builderStatusRow(),
       el("div", { class: "v2-wb__cards" }, cards, ask));
   }
   function liveOverview() {
@@ -17353,7 +17437,16 @@ function mount(root, ctx) {
         el("div", { class: "v2-wb__head" }, el("h1", { id: "v2-workbench-title" }, "Workbench"),
           el("span", { class: "v2-dim" }, "What you believe, and what you do about it. Agents build both.")),
         liveBeliefs(), liveGraph(), liveStrategies()),
-      builder());
+      builderOn && ctx.builder ? builderAside() : builder());
+  }
+  /* #584 2c-3: with the function's yes, the Builder's own panel in place of the layout-only sample: what it does, and
+   * the way in. It has no stake field and no sizing control. */
+  function builderAside() {
+    const start = el("button", { type: "button", class: "btn btn--primary", "data-builder-start": "new" }, "Start a strategy");
+    listen(start, "click", () => ctx.builder.start(null));
+    return el("aside", { class: "v2-wb__builder", "aria-labelledby": "v2-wb-builder-h", "data-workbench": "builder", "data-live": "" },
+      el("div", { class: "v2-card__head" }, el("h2", { id: "v2-wb-builder-h", class: "eyebrow" }, "Builder")),
+      el("p", { "data-builder-note": "" }, ctx.builder.note), start);
   }
   /* One live commit moment per review, with one idempotency key: Try again resends it; Review again starts another. */
   function liveReview() {
@@ -17363,7 +17456,10 @@ function mount(root, ctx) {
     source.review(target.id, target.version, target.act).then((card) => {
       if (reviewing !== target || !holder.isConnected) return;
       const draft = { act: target.act, kind: card.subject.kind, lineage: card.subject.lineage, version: card.subject.version,
-        name: card.subject.name, fields: card.frozen, blockers: card.blockers.map(blockerWords), live: true };
+        name: card.subject.name, fields: card.frozen, blockers: card.blockers.map(blockerWords), live: true,
+        /* #584 2c-3: with the Builder, what it chose and what the review says beside the blockers, as the server wrote them. */
+        ...(ctx.builder ? { blocker_codes: card.blockers, calls: card.judgement_calls.filter((c) => typeof c === "string"),
+          notices: Array.isArray(card.notices) ? card.notices.filter((n) => typeof n === "string") : [] } : {}) };
       /* A registered version's existing Record, for the words before Confirm (specs/workbench.md 11.4). */
       const registered = lv.regs.find((r) => r.lineage === card.subject.lineage && r.version === card.subject.version);
       const moment = V2Commit.create(dom, draft, badge, { digest: card.digest, outcome: card.outcome,
@@ -17391,6 +17487,7 @@ function mount(root, ctx) {
   function draw() {
     dropCommits();
     release();
+    if (pending) { reviewing = pending; view = "review"; pending = null; }
     put(root, view === "build" ? build() : view === "review" ? review() : overview());
     root.dataset.view = view;
     root.dataset.state = "ready";
@@ -17404,7 +17501,11 @@ function mount(root, ctx) {
   const page = { open: () => load().then(() => { reconcile(); draw(); }).catch(failed), unmount, chatChanged: learnChat,
     state: () => ({ view, selected, reviewing, listeners: removers.length }) };
   /* Opening also asks what Chat accepts. The read above starts at once and does not wait for that answer. */
-  return { ...page, open: () => { learnChat(); return page.open(); } };
+  /* #584 2c-3: the router opens the commit moment on a draft the Builder saved: the next draw shows it. */
+  return { ...page, reviewDraft: (target) => {
+    pending = { id: target.id, version: target.version, act: "register" };
+    if (root.dataset.state === "ready" && root.dataset.read !== "failed") draw();
+  }, open: () => { learnChat(); return page.open(); } };
 }
 
 return Object.freeze({ mount, unmount, NOT_CONNECTED });
@@ -17938,6 +18039,153 @@ function attach(root, chat, ctx) {
 return Object.freeze({ attach, STEPS });
 })();
 
+/* The Builder's page half (#584 checkpoint 2c-3, specs/workbench.md section 15): words to a strategy, in the v2
+ * document, behind the page switch workbench_builder. Four things, each a call the signed-in user's own token makes or
+ * a row it draws, and none writes a registration: a Builder conversation is started (api.workbench_thread); a draft is
+ * discarded (api.workbench_discard); the drafts the user has discarded are left out of the Workbench's list; and, when
+ * a turn ends, the strategy drafts it saved are told to the user, with the way to the one commit moment.
+ * The router composes this module only with the switch, joins it to Chat and to the Workbench, and draws nothing here
+ * until the function has said, in its one answer to what it accepts, that it takes Builder threads. A name is text, never
+ * markup. No field for money is asked for anywhere: the Builder drafts, and nothing is registered until the user confirms. */
+const V2Builder = (() => {
+"use strict";
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const KINDS = ["belief", "strategy"];
+const NOTE = "Builds a draft. Nothing is registered until you confirm it here.";
+/* [D] The words of a failure, by what the reader said: PT404 is not found; a missing function is a database that has
+ * not been given 063 yet; anything else is a failure that is not known. */
+const START_FAILURE = { not_found: "That version was not found, so no Builder conversation was started.",
+  unavailable: "Builder conversations are not available on this database yet.", failed: "Could not start a Builder conversation." };
+function failureOf(error) {
+  if (error && error.code === "PT404") return "not_found";
+  if (error && (error.status === 404 || error.code === "PGRST202")) return "unavailable";
+  return "failed";
+}
+function refuse(what) { throw new Error("The " + what + " answer was not what the reader documents."); }
+
+/* The reader client, under the signed-in user's own token, in the document's own environment. */
+function api(ctx) {
+  const env = sectionEnvironment(document.documentElement, {});
+  const scope = V2Readers.client(env, ctx.session, ctx.config).scope();
+  return { rpc: scope.rpc, dispose: () => env.cleanup() };
+}
+
+/* A Builder thread, with the version it will be asked about (or none): the id of the thread. */
+async function startThread(a, reference) {
+  let ref = null;
+  if (reference) {
+    if (!KINDS.includes(reference.kind) || !UUID.test(reference.id) || !Number.isSafeInteger(reference.version) || reference.version < 1) {
+      throw new Error("That is not a Workbench reference.");
+    }
+    ref = { kind: reference.kind, id: reference.id, version: reference.version };
+  }
+  const answer = await a.rpc("workbench_thread", { p_reference: ref });
+  if (!answer || answer.schema !== "workbench-thread/1" || answer.kind !== "builder" || !UUID.test(answer.thread_id)) refuse("thread");
+  return answer.thread_id;
+}
+
+/* Discard one unregistered version, under a key of its own: a retry of a click is a new click, and 063 answers a draft
+ * that is already discarded with the discard it has. A failure carries the page's code for it. */
+async function discard(a, item) {
+  if (!UUID.test(item.lineage) || !Number.isSafeInteger(item.version) || item.version < 1) throw new Error("That is not a draft.");
+  try {
+    const answer = await a.rpc("workbench_discard", { p_idempotency_key: crypto.randomUUID(), p_artifact: item.lineage, p_version: item.version });
+    if (!answer || answer.schema !== "workbench-discard/1" || answer.discarded !== true || answer.lineage !== item.lineage || answer.version !== item.version) refuse("discard");
+    return answer;
+  } catch (error) {
+    if (error && !error.signedOut) error.builderCode = failureOf(error);
+    throw error;
+  }
+}
+
+/* The drafts that are not discarded. 063 has no reader of discards: the review of a version says "discarded" among its
+ * blockers, so each version is asked once. A draft whose review cannot be read is kept, never hidden. When a lineage's
+ * latest version was discarded, the draft to show is the latest version that was not (the database's own rule for what
+ * the lineage's latest is): earlier versions are walked down until one is not discarded, or is registered, or none is
+ * left, so a discarded revision never strands the earlier draft that still blocks the lineage. */
+async function keep(a, drafts, source, regs) {
+  const ACT = { belief: "make_live", strategy: "register" };
+  const isGone = async (lineage, version, kind) => {
+    try {
+      const card = await a.rpc("workbench_review", { p_artifact: lineage, p_version: version, p_act: ACT[kind] });
+      return !!card && Array.isArray(card.blockers) && card.blockers.includes("discarded");
+    } catch (error) {
+      if (error && error.signedOut) throw error;
+      return false;
+    }
+  };
+  const out = [];
+  for (const d of drafts) {
+    if (!(await isGone(d.lineage, d.version, d.kind))) { out.push(d); continue; }
+    if (!source || typeof source.draftAt !== "function") continue;
+    for (let v = d.version - 1; v >= 1; v -= 1) {
+      if ((regs || []).some((r) => r.lineage === d.lineage && r.version === v)) break;
+      if (await isGone(d.lineage, v, d.kind)) continue;
+      out.push(await source.draftAt(d.lineage, v, d.kind, regs || []));
+      break;
+    }
+  }
+  return out;
+}
+
+/* The strategy drafts a turn saved. A snapshot at a turn's start; at its end, every lineage whose latest version is not
+ * the one the snapshot held is new. Names are read from the version itself. */
+function watcher(a) {
+  let seen = null;
+  const asOf = () => new Date().toISOString();
+  async function snapshot() {
+    const page = await a.rpc("list_artifacts", { p_as_of: asOf(), p_kind: "strategy", p_limit: 100, p_offset: 0 });
+    if (!page || !Array.isArray(page.artifacts)) refuse("drafts");
+    return new Map(page.artifacts.filter((x) => x && UUID.test(x.id) && Number.isSafeInteger(x.version)).map((x) => [x.id, x.version]));
+  }
+  return {
+    seed() { seen = snapshot(); return seen; },
+    async added() {
+      if (!seen) { seen = snapshot(); await seen; return []; }
+      const before = await seen, now = await snapshot(), out = [];
+      seen = Promise.resolve(now);
+      for (const [id, version] of now) {
+        if ((before.get(id) || 0) >= version) continue;
+        const v = await a.rpc("get_artifact", { p_id: id, p_as_of: asOf(), p_version: version });
+        if (!v || v.id !== id || v.version !== version || !v.body || typeof v.body.name !== "string") continue;
+        out.push({ lineage: id, version, name: v.body.name });
+      }
+      return out;
+    },
+  };
+}
+
+/* Rows over Chat's composer. Text only: a name never becomes an element. */
+function row(doc, attrs, ...kids) {
+  const e = doc.createElement("div");
+  e.className = "v2-next";
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  e.append(...kids);
+  return e;
+}
+function noteRow(doc) {
+  return row(doc, { "data-v2-builder": "", role: "group", "aria-label": "Builder conversation" }, doc.createTextNode("Builder · " + NOTE));
+}
+function draftedRow(doc, item, review) {
+  const name = doc.createElement("strong");
+  name.setAttribute("data-name", "");
+  name.textContent = item.name;
+  const version = doc.createElement("span");
+  version.setAttribute("data-version", "");
+  version.textContent = " · v" + item.version;
+  const open = doc.createElement("button");
+  open.type = "button";
+  open.className = "v2-next__btn";
+  open.setAttribute("data-v2-review", item.lineage + ":" + item.version);
+  open.textContent = "Review to register";
+  open.addEventListener("click", () => review(item));
+  return row(doc, { "data-v2-drafted": item.lineage + ":" + item.version, role: "status" },
+    doc.createTextNode("The Builder saved a draft strategy "), name, version, doc.createTextNode(". It is not registered. "), open);
+}
+
+return Object.freeze({ NOTE, START_FAILURE, failureOf, api, startThread, discard, keep, watcher, noteRow, draftedRow });
+})();
+
 const finalTestState = { values: new Map(), pending: new Map(), listeners: new Set(), looks: new Map() };
 /* The v2 shell's router (#527, specs/v2-shell.md, "The document" and "The page-module seam"). Runs in the document's
  * private closure, beside the extracted Chat factory (mountChat), the page modules and the sample module. One document,
@@ -18041,15 +18289,19 @@ function mount(name) {
       panelTransport(transport) { panelTransport = transport; },
       sendExtra() { return panelLayer ? panelLayer.reference() : {}; },
       observeEvent(name, data, thread) { if (panelLayer) panelLayer.event(name, data, thread); },
+      workbenchReference(text) { return chatLayer ? chatLayer.takeReference(text) : {}; },
+      workbenchCapabilities(ask) { askCapabilities = ask; },
+      sendRefused(code) { if (code === "workbench_disabled") referenceRefused(); },
       threadChanged(id) {
         held.thread = id;
+        builderThreadChanged(id);
         if (screen === "chat") history.replaceState({}, "", "/" + location.search + fragment("chat", id));
         project();
       },
       focusChat() { navigate("chat", held.thread); }
     });
   } else if (PAGES[name]) {
-    controller = PAGES[name].mount($("v2-" + name + "-root"), { session: sharedSession, signedOut, navigate, ask,
+    controller = PAGES[name].mount($("v2-" + name + "-root"), { session: sharedSession, signedOut, navigate, ask, askAbout, chatAccepts, builder: builderHooks,
       config: { SUPABASE_URL, SUPABASE_KEY }, sampleBadge: V2Samples.badge, sampleMark: V2Samples.mark, samplePanel: V2Samples.panel });
   }
   if (controller) mounts.set(name, controller);
@@ -18080,7 +18332,7 @@ async function renderRoute() {
       return;
     }
     const page = mount(screen), key = (r.id || "") + "/" + (r.arg || "");
-    if (page && opened.get(screen) !== key) { opened.set(screen, key); await page.open(r.id, r.arg); }
+    if (page && (opened.get(screen) !== key || (screen === "workbench" && builderReopen()))) { opened.set(screen, key); await page.open(r.id, r.arg); }
   } catch (error) { if (at === seq && !disposed) notice(error.message, true); }
 }
 /* The terminal, mounted once, with v2's Chat layer over it (v2_chat.js). */
@@ -18089,6 +18341,7 @@ async function chatReady() {
   if (!chatLayer && !disposed) chatLayer = V2Chat.attach($("chat-root"), chat, { navigate, prefill });
   if (!panelLayer && !disposed && panelTransport) panelLayer = V2Panel.attach($("chat-root"), chat, { navigate, owner, transport: panelTransport,
     signedIn() { try { const held = TclSession.load(); return !!held && held.user.id === owner; } catch (_) { return false; } } });
+  if (chatLayer) chatLayer.hooks({ turnStarted: builderTurnStarted, turnEnded: builderTurnEnded });
   return chat;
 }
 /* Words in Chat's composer, focused. Sending starts an agent turn, which is the user's act. */
@@ -18101,6 +18354,100 @@ function prefill(text) {
   return true;
 }
 const NOT_TAKEN = "Chat is still sending your last question. Your new one is kept in the Ask bar.";
+/* #584 2c-2: whether the function accepts a Workbench reference, which its capabilities answer says (workbench: true).
+ * Asked once, under Chat's own authorization: Chat is mounted, hidden, the first time a page asks. What comes back
+ * stands until the page is loaded again: anything but the function's yes is a no, a failure to ask included, and a
+ * refused reference is a no from then on. */
+let askCapabilities = null, accepted = null;
+function chatAccepts() {
+  if (accepted) return accepted;
+  return accepted = (async () => {
+    if (!askCapabilities && !disposed) await mount("chat").ready;
+    const c = askCapabilities && !disposed ? await askCapabilities() : null;
+    lastCapabilities = c;
+    return !!c && c.schema === "tcl-terminal-capabilities/1" && c.workbench === true;
+  })().catch(() => false);
+}
+/* The function refused a question because it carried a reference: it accepts none now. Chat says so over its
+ * composer, and the Workbench takes "Ask in Chat" away. */
+function referenceRefused() {
+  accepted = Promise.resolve(false);
+  if (chatLayer) chatLayer.referenceRefused();
+  mounts.get("workbench")?.chatChanged?.();
+}
+/* A Workbench card's "Ask in Chat": Chat opens on the conversation it holds, as the ask bar does, with that version
+ * attached to the next question, once the function has said it accepts one. The composer is focused and nothing is
+ * sent. The Chat layer attaches nothing after a refusal, whatever was answered before: then the page says so. */
+function askAbout(reference) {
+  (async () => {
+    if (!(await chatAccepts())) { notice("Chat cannot read the Workbench right now. Nothing was attached.", true); return; }
+    navigate("chat", held.thread);
+    await chatReady();
+    if (!chatLayer || disposed) return;
+    if (!chatLayer.attachReference(reference)) { notice("Chat cannot read the Workbench right now. Nothing was attached.", true); return; }
+    $("chat-input")?.focus();
+  })().catch(error => notice(error.message, true));
+}
+/* #584 2c-3: the Builder. Drawn only on the function's yes (capabilities: builder and workbench), which the one ask
+ * already made brings; a refused reference takes it away with Chat's. A Builder conversation is a thread the owner
+ * creates (api.workbench_thread) and Chat then opens, with the version it is about attached to its first question. */
+let lastCapabilities = null, builderApi = null, builderWatch = null, builderDirty = false;
+const builderThreads = new Set();
+async function builderAccepts() {
+  if (!(await chatAccepts())) return false;
+  return !!lastCapabilities && lastCapabilities.schema === "tcl-terminal-capabilities/1" && lastCapabilities.builder === true;
+}
+function builderClient() {
+  if (!builderApi) {
+    builderApi = V2Builder.api({ session: sharedSession, config: { SUPABASE_URL, SUPABASE_KEY } });
+    removers.push(() => builderApi.dispose());
+  }
+  return builderApi;
+}
+function builderReopen() { const again = builderDirty; builderDirty = false; return again; }
+const builderHooks = Object.freeze({ accepts: builderAccepts, note: V2Builder.NOTE, start: startBuilder,
+  discard: (item) => V2Builder.discard(builderClient(), item), keep: (drafts, source, regs) => V2Builder.keep(builderClient(), drafts, source, regs) });
+function builderThreadChanged(id) {
+  document.querySelector("#chat-root [data-v2-builder]")?.remove();
+  document.querySelectorAll("#chat-root [data-v2-drafted]").forEach((row) => row.remove());
+  if (builderThreads.has(id) && $("chat-composer")) $("chat-composer").before(V2Builder.noteRow(document));
+}
+async function startBuilder(reference) {
+  try {
+    if (!(await builderAccepts())) { notice("The Builder is not available right now. Nothing was started.", true); return; }
+    const id = await V2Builder.startThread(builderClient(), reference);
+    builderThreads.add(id);
+    navigate("chat", id);
+    const chat = await chatReady();
+    for (let i = 0; i < 100 && !disposed && chat.thread() !== id; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    if (disposed || chat.thread() !== id) return;
+    builderThreadChanged(id);
+    if (reference && !chatLayer.attachReference(reference)) { notice("Chat cannot read the Workbench right now. Nothing was attached.", true); return; }
+    $("chat-input")?.focus();
+  } catch (error) {
+    if (error && error.signedOut) { signedOut(); return; }
+    notice(V2Builder.START_FAILURE[V2Builder.failureOf(error)], true);
+  }
+}
+/* A turn's start takes a snapshot of the owner's strategy drafts; its end tells what is new. A refused or failed turn
+ * tells nothing, and the Workbench reads its drafts again the next time it is opened. */
+function builderWatcher() { return builderWatch || (builderWatch = V2Builder.watcher(builderClient())); }
+async function builderTurnStarted() {
+  if (!(await builderAccepts()) || disposed) return;
+  builderWatcher().seed().catch(() => {});
+}
+async function builderTurnEnded() {
+  if (!(await builderAccepts()) || disposed) return;
+  builderDirty = true;
+  const added = await builderWatcher().added().catch(() => []);
+  if (disposed || !added.length || !$("chat-composer")) return;
+  for (const item of added) $("chat-composer").before(V2Builder.draftedRow(document, item, reviewDraft));
+}
+/* The row's "Review to register": the Workbench opens on the one commit moment for that draft. */
+function reviewDraft(item) {
+  navigate("workbench", null);
+  mounts.get("workbench")?.reviewDraft?.({ id: item.lineage, version: item.version });
+}
 /* The ask bar, and a page's "Ask about this": Chat opens with the question in its composer. */
 async function ask(text) {
   navigate("chat", held.thread);
